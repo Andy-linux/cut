@@ -160,10 +160,10 @@ class CropConfig:
 
     min_cut_ratio: float = 0.01
     max_cut_ratio: float = 0.30
-    max_cut_top_ratio: float = 0.06
-    max_cut_bottom_ratio: float = 0.08
-    max_cut_left_ratio: float = 0.08
-    max_cut_right_ratio: float = 0.08
+    max_cut_top_ratio: float = 0.09
+    max_cut_bottom_ratio: float = 0.15
+    max_cut_left_ratio: float = 0.10
+    max_cut_right_ratio: float = 0.10
     auto_keep_box_from_caps: bool = True
     safe_margin_norm: float = 0.002
 
