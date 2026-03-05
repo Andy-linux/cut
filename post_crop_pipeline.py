@@ -4,6 +4,7 @@
 import argparse
 import ast
 import csv
+import gc
 import io
 import json
 import logging
@@ -159,6 +160,47 @@ class ThreadSafeStats:
         """读取统计快照。"""
         with self._lock:
             return self.posts, self.uploaded, self.failed, self.skipped
+
+
+class _ExecutorShuttingDown(Exception):
+    """内部控制流：执行器正在关闭，提前终止当前 post 处理。"""
+
+
+def _is_executor_shutdown_error(exc: BaseException) -> bool:
+    """判断是否为执行器关闭导致的提交失败。"""
+    if not isinstance(exc, RuntimeError):
+        return False
+    return "cannot schedule new futures after shutdown" in str(exc).lower()
+
+
+def preflight_exception_cleanup() -> None:
+    """主循环前做一次异常态清理，兼容复用解释器场景。"""
+    try:
+        active_children = multiprocessing.active_children()
+    except Exception:
+        active_children = []
+
+    terminated = 0
+    for child in active_children:
+        try:
+            child.join(timeout=0)
+            if child.is_alive():
+                child.terminate()
+                child.join(timeout=1.0)
+                terminated += 1
+        except Exception:
+            continue
+
+    gc.collect()
+
+    if active_children:
+        logging.warning(
+            "预清理: 发现活跃子进程=%d, 已回收=%d",
+            len(active_children),
+            terminated,
+        )
+    else:
+        logging.debug("预清理: 未发现活跃子进程")
 
 
 def parse_args() -> argparse.Namespace:
@@ -939,6 +981,7 @@ def process_posts(args: argparse.Namespace) -> None:
     download_submit_sem = threading.Semaphore(global_download_max_inflight)
     process_submit_sem = threading.Semaphore(global_process_max_inflight)
     upload_submit_sem = threading.Semaphore(global_upload_max_inflight)
+    shutdown_event = threading.Event()
 
     logging.info("计划处理 post 数量: %d", len(candidate_posts))
 
@@ -955,6 +998,10 @@ def process_posts(args: argparse.Namespace) -> None:
         stats.add(posts=1)
 
         try:
+            if shutdown_event.is_set():
+                logging.debug("post=%s 检测到清理信号，跳过", post_id)
+                return
+
             image_count = download_counts.get(post_id)
             if image_count is None or image_count <= 0:
                 error_text = "metadata 缺失 downloaded_count 或 downloaded_count<=0"
@@ -1040,17 +1087,26 @@ def process_posts(args: argparse.Namespace) -> None:
 
             while True:
                 while len(pending_downloads) < download_max_inflight:
+                    if shutdown_event.is_set():
+                        raise _ExecutorShuttingDown("下载执行器正在回收")
                     try:
                         idx = next(download_iter)
                     except StopIteration:
                         break
 
                     url = build_url(args.base_url_template, post_id, idx)
+                    if shutdown_event.is_set():
+                        raise _ExecutorShuttingDown("下载执行器正在回收")
                     download_submit_sem.acquire()
                     try:
                         future = download_executor_local.submit(
                             download_client.download, url
                         )
+                    except RuntimeError as exc:
+                        download_submit_sem.release()
+                        if _is_executor_shutdown_error(exc):
+                            raise _ExecutorShuttingDown("下载执行器已关闭") from exc
+                        raise
                     except Exception:
                         download_submit_sem.release()
                         raise
@@ -1318,6 +1374,8 @@ def process_posts(args: argparse.Namespace) -> None:
                         "payload": out_payload,
                         "applied_actual": bool(proc_result.get("applied", False)),
                     }
+                    if shutdown_event.is_set():
+                        raise _ExecutorShuttingDown("上传执行器正在回收")
                     upload_submit_sem.acquire()
                     try:
                         upload_future = upload_executor_local.submit(
@@ -1328,6 +1386,11 @@ def process_posts(args: argparse.Namespace) -> None:
                             int(args.upload_retries),
                             "image/webp",
                         )
+                    except RuntimeError as exc:
+                        upload_submit_sem.release()
+                        if _is_executor_shutdown_error(exc):
+                            raise _ExecutorShuttingDown("上传执行器已关闭") from exc
+                        raise
                     except Exception as exc:
                         upload_submit_sem.release()
                         local_failed += 1
@@ -1402,9 +1465,16 @@ def process_posts(args: argparse.Namespace) -> None:
                     )
                     drain_proc_futures(done_proc)
 
+                if shutdown_event.is_set():
+                    raise _ExecutorShuttingDown("裁切执行器正在回收")
                 process_submit_sem.acquire()
                 try:
                     proc_future = process_executor.submit(crop_encode_worker, proc_task)
+                except RuntimeError as exc:
+                    process_submit_sem.release()
+                    if _is_executor_shutdown_error(exc):
+                        raise _ExecutorShuttingDown("裁切执行器已关闭") from exc
+                    raise
                 except Exception as exc:
                     process_submit_sem.release()
                     local_failed += 1
@@ -1432,6 +1502,8 @@ def process_posts(args: argparse.Namespace) -> None:
                     list(upload_futures.keys()), return_when=FIRST_COMPLETED
                 )
                 drain_upload_futures(done_upload)
+        except _ExecutorShuttingDown as exc:
+            logging.warning("post=%s 执行器回收中，提前结束: %s", post_id, exc)
         except Exception as exc:
             local_failed += 1
             logging.exception("post=%s 处理异常", post_id)
@@ -1457,6 +1529,8 @@ def process_posts(args: argparse.Namespace) -> None:
         else max(50, total_candidate_posts // 20)
     )
     progress_time_interval = 30.0
+
+    preflight_exception_cleanup()
 
     try:
         download_executor = ThreadPoolExecutor(max_workers=download_workers)
@@ -1496,7 +1570,11 @@ def process_posts(args: argparse.Namespace) -> None:
                 )
                 last_progress_time = now
     finally:
-        download_client.close()
+        shutdown_event.set()
+        try:
+            download_client.close()
+        except Exception:
+            logging.exception("关闭下载客户端失败")
         if post_executor is not None:
             post_executor.shutdown(wait=True)
         if download_executor is not None:
