@@ -12,11 +12,18 @@ import os
 import random
 import threading
 import time
-from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, ThreadPoolExecutor, as_completed, wait
+from concurrent.futures import (
+    FIRST_COMPLETED,
+    Future,
+    ProcessPoolExecutor,
+    ThreadPoolExecutor,
+    as_completed,
+    wait,
+)
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple, cast
 
 import pandas as pd
 import requests
@@ -138,7 +145,9 @@ class ThreadSafeStats:
         self.failed = 0
         self.skipped = 0
 
-    def add(self, posts: int = 0, uploaded: int = 0, failed: int = 0, skipped: int = 0) -> None:
+    def add(
+        self, posts: int = 0, uploaded: int = 0, failed: int = 0, skipped: int = 0
+    ) -> None:
         """累加统计值。"""
         with self._lock:
             self.posts += posts
@@ -156,27 +165,45 @@ def parse_args() -> argparse.Namespace:
     """解析命令行参数。"""
     loaded_env_path = load_env_file()
 
-    parser = argparse.ArgumentParser(description="基于水印检测 CSV 执行 post 统一裁切并回传 R2")
+    parser = argparse.ArgumentParser(
+        description="基于水印检测 CSV 执行 post 统一裁切并回传 R2"
+    )
 
     try:
         default_max_posts = get_env_int("POST_CROP_MAX_POSTS", 0)
         legacy_download_timeout = get_env_float("POST_CROP_DOWNLOAD_TIMEOUT", 20.0)
-        default_download_connect_timeout = get_env_float("POST_CROP_DOWNLOAD_CONNECT_TIMEOUT", 5.0)
-        default_download_read_timeout = get_env_float("POST_CROP_DOWNLOAD_READ_TIMEOUT", legacy_download_timeout)
+        default_download_connect_timeout = get_env_float(
+            "POST_CROP_DOWNLOAD_CONNECT_TIMEOUT", 5.0
+        )
+        default_download_read_timeout = get_env_float(
+            "POST_CROP_DOWNLOAD_READ_TIMEOUT", legacy_download_timeout
+        )
         default_download_retries = get_env_int("POST_CROP_DOWNLOAD_RETRIES", 3)
         default_upload_retries = get_env_int("POST_CROP_UPLOAD_RETRIES", 3)
         default_download_workers = get_env_int("POST_CROP_DOWNLOAD_WORKERS", 128)
-        default_process_workers = get_env_int("POST_CROP_PROCESS_WORKERS", max(multiprocessing.cpu_count() - 2, 1))
+        default_process_workers = get_env_int(
+            "POST_CROP_PROCESS_WORKERS", max(multiprocessing.cpu_count() - 2, 1)
+        )
         default_upload_workers = get_env_int("POST_CROP_UPLOAD_WORKERS", 128)
         default_post_workers = get_env_int("POST_CROP_POST_WORKERS", 6)
-        default_download_max_inflight = get_env_int("POST_CROP_DOWNLOAD_MAX_INFLIGHT", 512)
-        default_process_max_inflight = get_env_int("POST_CROP_PROCESS_MAX_INFLIGHT", 256)
+        default_download_max_inflight = get_env_int(
+            "POST_CROP_DOWNLOAD_MAX_INFLIGHT", 512
+        )
+        default_process_max_inflight = get_env_int(
+            "POST_CROP_PROCESS_MAX_INFLIGHT", 256
+        )
         default_upload_max_inflight = get_env_int("POST_CROP_UPLOAD_MAX_INFLIGHT", 512)
-        default_http_pool_connections = get_env_int("POST_CROP_HTTP_POOL_CONNECTIONS", default_download_workers)
+        default_http_pool_connections = get_env_int(
+            "POST_CROP_HTTP_POOL_CONNECTIONS", default_download_workers
+        )
         default_http_adapter_retries = get_env_int("POST_CROP_HTTP_ADAPTER_RETRIES", 0)
-        default_download_retry_base = get_env_float("POST_CROP_DOWNLOAD_RETRY_BASE", 0.5)
+        default_download_retry_base = get_env_float(
+            "POST_CROP_DOWNLOAD_RETRY_BASE", 0.5
+        )
         default_upload_retry_base = get_env_float("POST_CROP_UPLOAD_RETRY_BASE", 0.5)
-        default_r2_pool_connections = get_env_int("POST_CROP_R2_MAX_POOL_CONNECTIONS", default_upload_workers)
+        default_r2_pool_connections = get_env_int(
+            "POST_CROP_R2_MAX_POOL_CONNECTIONS", default_upload_workers
+        )
     except ValueError as exc:
         parser.error(str(exc))
 
@@ -192,31 +219,119 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--base-url-template",
-        default=get_env_str("POST_CROP_DOWNLOAD_URL_TEMPLATE") or get_env_str("POST_CROP_BASE_URL_TEMPLATE"),
+        default=get_env_str("POST_CROP_DOWNLOAD_URL_TEMPLATE")
+        or get_env_str("POST_CROP_BASE_URL_TEMPLATE"),
         help="图片 URL 模板",
     )
-    parser.add_argument("--max-posts", type=int, default=default_max_posts, help="最多处理多少个 post，0 表示不限制")
-    parser.add_argument("--post-id", action="append", default=[], help="仅处理指定 post_id，可重复传入")
-    parser.add_argument("--dry-run", action="store_true", help="仅打印计划，不下载不上传")
-    parser.add_argument("--download-connect-timeout", type=float, default=default_download_connect_timeout, help="下载连接超时秒数")
-    parser.add_argument("--download-read-timeout", type=float, default=default_download_read_timeout, help="下载读取超时秒数")
-    parser.add_argument("--download-retries", type=int, default=default_download_retries, help="下载重试次数")
-    parser.add_argument("--upload-retries", type=int, default=default_upload_retries, help="上传重试次数")
-    parser.add_argument("--download-workers", type=int, default=default_download_workers, help="下载线程数")
-    parser.add_argument("--process-workers", type=int, default=default_process_workers, help="裁切进程数")
-    parser.add_argument("--upload-workers", type=int, default=default_upload_workers, help="上传线程数")
-    parser.add_argument("--post-workers", type=int, default=default_post_workers, help="并行处理 post 数")
-    parser.add_argument("--download-max-inflight", type=int, default=default_download_max_inflight, help="下载阶段最大在途任务数")
-    parser.add_argument("--process-max-inflight", type=int, default=default_process_max_inflight, help="裁切阶段最大在途任务数")
-    parser.add_argument("--upload-max-inflight", type=int, default=default_upload_max_inflight, help="上传阶段最大在途任务数")
-    parser.add_argument("--http-pool-connections", type=int, default=default_http_pool_connections, help="下载连接池大小")
-    parser.add_argument("--http-adapter-retries", type=int, default=default_http_adapter_retries, help="requests 连接层重试次数")
-    parser.add_argument("--download-retry-base", type=float, default=default_download_retry_base, help="下载指数退避基础秒数")
-    parser.add_argument("--upload-retry-base", type=float, default=default_upload_retry_base, help="上传指数退避基础秒数")
-    parser.add_argument("--r2-max-pool-connections", type=int, default=default_r2_pool_connections, help="R2 连接池大小")
+    parser.add_argument(
+        "--max-posts",
+        type=int,
+        default=default_max_posts,
+        help="最多处理多少个 post，0 表示不限制",
+    )
+    parser.add_argument(
+        "--post-id", action="append", default=[], help="仅处理指定 post_id，可重复传入"
+    )
+    parser.add_argument(
+        "--dry-run", action="store_true", help="仅打印计划，不下载不上传"
+    )
+    parser.add_argument(
+        "--download-connect-timeout",
+        type=float,
+        default=default_download_connect_timeout,
+        help="下载连接超时秒数",
+    )
+    parser.add_argument(
+        "--download-read-timeout",
+        type=float,
+        default=default_download_read_timeout,
+        help="下载读取超时秒数",
+    )
+    parser.add_argument(
+        "--download-retries",
+        type=int,
+        default=default_download_retries,
+        help="下载重试次数（不含首次尝试）",
+    )
+    parser.add_argument(
+        "--upload-retries",
+        type=int,
+        default=default_upload_retries,
+        help="上传重试次数（不含首次尝试）",
+    )
+    parser.add_argument(
+        "--download-workers",
+        type=int,
+        default=default_download_workers,
+        help="下载线程数",
+    )
+    parser.add_argument(
+        "--process-workers",
+        type=int,
+        default=default_process_workers,
+        help="裁切进程数",
+    )
+    parser.add_argument(
+        "--upload-workers", type=int, default=default_upload_workers, help="上传线程数"
+    )
+    parser.add_argument(
+        "--post-workers",
+        type=int,
+        default=default_post_workers,
+        help="并行处理 post 数",
+    )
+    parser.add_argument(
+        "--download-max-inflight",
+        type=int,
+        default=default_download_max_inflight,
+        help="下载阶段最大在途任务数",
+    )
+    parser.add_argument(
+        "--process-max-inflight",
+        type=int,
+        default=default_process_max_inflight,
+        help="裁切阶段最大在途任务数",
+    )
+    parser.add_argument(
+        "--upload-max-inflight",
+        type=int,
+        default=default_upload_max_inflight,
+        help="上传阶段最大在途任务数",
+    )
+    parser.add_argument(
+        "--http-pool-connections",
+        type=int,
+        default=default_http_pool_connections,
+        help="下载连接池大小",
+    )
+    parser.add_argument(
+        "--http-adapter-retries",
+        type=int,
+        default=default_http_adapter_retries,
+        help="requests 连接层重试次数",
+    )
+    parser.add_argument(
+        "--download-retry-base",
+        type=float,
+        default=default_download_retry_base,
+        help="下载指数退避基础秒数",
+    )
+    parser.add_argument(
+        "--upload-retry-base",
+        type=float,
+        default=default_upload_retry_base,
+        help="上传指数退避基础秒数",
+    )
+    parser.add_argument(
+        "--r2-max-pool-connections",
+        type=int,
+        default=default_r2_pool_connections,
+        help="R2 连接池大小",
+    )
     parser.add_argument(
         "--r2-prefix",
-        default=get_env_str("POST_CROP_UPLOAD_KEY_PREFIX") or get_env_str("POST_CROP_R2_PREFIX", "cut"),
+        default=get_env_str("POST_CROP_UPLOAD_KEY_PREFIX")
+        or get_env_str("POST_CROP_R2_PREFIX", "cut"),
         help="R2 对象前缀",
     )
     parser.add_argument(
@@ -249,9 +364,15 @@ def parse_args() -> argparse.Namespace:
         "metadata_parquet": "POST_CROP_METADATA_PARQUET",
         "base_url_template": "POST_CROP_DOWNLOAD_URL_TEMPLATE(或 POST_CROP_BASE_URL_TEMPLATE)",
     }
-    missing_required = [env_name for attr, env_name in required_values.items() if not getattr(args, attr)]
+    missing_required = [
+        env_name
+        for attr, env_name in required_values.items()
+        if not getattr(args, attr)
+    ]
     if missing_required:
-        parser.error("缺少必要配置，请通过参数或 env 文件提供: " + ", ".join(missing_required))
+        parser.error(
+            "缺少必要配置，请通过参数或 env 文件提供: " + ", ".join(missing_required)
+        )
 
     if not args.dry_run:
         missing_r2 = [key for key in REQUIRED_R2_ENV_KEYS if not get_env_str(key)]
@@ -336,14 +457,18 @@ def find_first_column(columns: List[str], candidates: List[str]) -> Optional[str
     return None
 
 
-def load_detection_samples(csv_path: str, post_filter: Optional[Set[str]] = None) -> Dict[str, Dict[int, DetectionRow]]:
+def load_detection_samples(
+    csv_path: str, post_filter: Optional[Set[str]] = None
+) -> Dict[str, Dict[int, DetectionRow]]:
     """加载检测 CSV，仅保留 0/1 号样本图的检测信息。"""
     result: Dict[str, Dict[int, DetectionRow]] = {}
+    skipped_invalid_custom_id = 0
     with open(csv_path, "r", encoding="utf-8", newline="") as fp:
         reader = csv.DictReader(fp)
         for row in reader:
             parsed = parse_custom_id(str(row.get("custom_id", "")).strip())
             if parsed is None:
+                skipped_invalid_custom_id += 1
                 continue
 
             post_id, image_index = parsed
@@ -361,6 +486,10 @@ def load_detection_samples(csv_path: str, post_filter: Optional[Set[str]] = None
                 has_watermark=has_watermark,
                 bboxes=bboxes,
             )
+    if skipped_invalid_custom_id > 0:
+        logging.warning(
+            "检测 CSV 中有 %d 行 custom_id 非法，已跳过", skipped_invalid_custom_id
+        )
     return result
 
 
@@ -368,9 +497,13 @@ def load_download_counts(parquet_path: str) -> Dict[str, int]:
     """从 parquet 读取 post 的 downloaded_count。"""
     df = pd.read_parquet(parquet_path)
     post_col = find_first_column(df.columns.tolist(), ["post_id", "id", "postid"])
-    count_col = find_first_column(df.columns.tolist(), ["downloaded_count", "download_count"])
+    count_col = find_first_column(
+        df.columns.tolist(), ["downloaded_count", "download_count"]
+    )
     if post_col is None or count_col is None:
-        raise ValueError("parquet 缺少 post_id/id 或 downloaded_count/download_count 列")
+        raise ValueError(
+            "parquet 缺少 post_id/id 或 downloaded_count/download_count 列"
+        )
 
     sub = df[[post_col, count_col]].copy()
     counts: Dict[str, int] = {}
@@ -381,7 +514,7 @@ def load_download_counts(parquet_path: str) -> Dict[str, int]:
             continue
         post_id = str(post_value).strip()
         try:
-            count = int(count_value)
+            count = int(cast(Any, count_value))
         except (TypeError, ValueError):
             continue
         counts[post_id] = count
@@ -395,7 +528,7 @@ def build_url(base_url_template: str, post_id: str, image_index: int) -> str:
 
 def backoff_sleep(base: float, attempt: int, jitter: float = 0.2) -> None:
     """指数退避等待。"""
-    delay = max(0.0, base) * (2 ** attempt) + random.uniform(0.0, max(0.0, jitter))
+    delay = max(0.0, base) * (2**attempt) + random.uniform(0.0, max(0.0, jitter))
     if delay > 0.0:
         time.sleep(delay)
 
@@ -434,10 +567,12 @@ class DownloadClient:
     def download(self, url: str) -> Tuple[Optional[bytes], Optional[str]]:
         """下载图片，失败时按指数退避重试。"""
         last_error: Optional[str] = None
-        max_attempts = max(1, self.retries)
+        max_attempts = 1 + max(0, self.retries)
         for attempt in range(max_attempts):
             try:
-                response = self.session.get(url, timeout=(self.connect_timeout, self.read_timeout))
+                response = self.session.get(
+                    url, timeout=(self.connect_timeout, self.read_timeout)
+                )
                 status = response.status_code
                 if status >= 500:
                     raise requests.HTTPError(f"HTTP {status}", response=response)
@@ -447,13 +582,20 @@ class DownloadClient:
             except requests.RequestException as exc:
                 last_error = str(exc)
                 if attempt + 1 < max_attempts:
+                    logging.warning(
+                        "下载重试: url=%s, attempt=%d/%d, error=%s",
+                        url,
+                        attempt + 1,
+                        max_attempts,
+                        last_error,
+                    )
                     backoff_sleep(self.retry_base, attempt)
         return None, last_error
 
 
 def now_iso() -> str:
     """返回 ISO 时间戳（UTC）。"""
-    return datetime.utcnow().isoformat() + "Z"
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def make_state_token(post_id: str, image_index: int) -> str:
@@ -523,10 +665,16 @@ class R2UploadClient:
         access_key = os.environ.get("R2_ACCESS_KEY_ID")
         secret_key = os.environ.get("R2_SECRET_ACCESS_KEY")
         bucket = os.environ.get("R2_BUCKET")
-        endpoint = os.environ.get("R2_ENDPOINT", f"https://{account_id}.r2.cloudflarestorage.com")
+        endpoint = os.environ.get(
+            "R2_ENDPOINT", f"https://{account_id}.r2.cloudflarestorage.com"
+        )
 
-        if not self.dry_run and (not account_id or not access_key or not secret_key or not bucket):
-            raise RuntimeError("缺少 R2 环境变量: R2_ACCOUNT_ID/R2_ACCESS_KEY_ID/R2_SECRET_ACCESS_KEY/R2_BUCKET")
+        if not self.dry_run and (
+            not account_id or not access_key or not secret_key or not bucket
+        ):
+            raise RuntimeError(
+                "缺少 R2 环境变量: R2_ACCOUNT_ID/R2_ACCESS_KEY_ID/R2_SECRET_ACCESS_KEY/R2_BUCKET"
+            )
 
         client = boto3.client(
             "s3",
@@ -566,14 +714,23 @@ class R2UploadClient:
             client = self._uploader["client"]
             bucket = self._uploader["bucket"]
             last_error: Optional[str] = None
-            max_attempts = max(1, retries)
+            max_attempts = 1 + max(0, retries)
             for attempt in range(max_attempts):
                 try:
-                    client.put_object(Bucket=bucket, Key=key, Body=payload, ContentType=content_type)
+                    client.put_object(
+                        Bucket=bucket, Key=key, Body=payload, ContentType=content_type
+                    )
                     return True, key, None
                 except Exception as exc:
                     last_error = str(exc)
                     if attempt + 1 < max_attempts:
+                        logging.warning(
+                            "上传重试: key=%s, attempt=%d/%d, error=%s",
+                            key,
+                            attempt + 1,
+                            max_attempts,
+                            last_error,
+                        )
                         backoff_sleep(self.retry_base, attempt)
             logging.error("上传失败: %s, 错误: %s", key, last_error)
             return False, key, last_error
@@ -598,7 +755,13 @@ def build_sample_detections(
         try:
             with Image.open(io.BytesIO(image_bytes)) as img:
                 width, height = img.size
-        except Exception:
+        except Exception as exc:
+            logging.warning(
+                "post=%s 样本图解码失败: image_index=%d, error=%s",
+                post_id,
+                sample_idx,
+                exc,
+            )
             continue
         samples.append(
             SampleDetection(
@@ -635,8 +798,15 @@ def crop_encode_worker(task: Dict[str, Any]) -> Dict[str, Any]:
             if cropped.mode != "RGB":
                 cropped = cropped.convert("RGB")
             out_buffer = io.BytesIO()
-            cropped.save(out_buffer, format="WEBP", quality=webp_quality, method=webp_method)
-            return {"ok": True, "payload": out_buffer.getvalue(), "applied": True, "error": None}
+            cropped.save(
+                out_buffer, format="WEBP", quality=webp_quality, method=webp_method
+            )
+            return {
+                "ok": True,
+                "payload": out_buffer.getvalue(),
+                "applied": True,
+                "error": None,
+            }
     except Exception as exc:
         return {"ok": False, "payload": None, "applied": False, "error": str(exc)}
 
@@ -650,23 +820,46 @@ def process_posts(args: argparse.Namespace) -> None:
     if loaded_env_path:
         logging.info("已加载环境配置: %s", loaded_env_path)
 
+    logging.info(
+        "启动: dry_run=%s force=%s max_posts=%d",
+        args.dry_run,
+        args.force,
+        int(args.max_posts),
+    )
+    logging.debug(
+        "配置细节: post_filters=%d csv=%s metadata=%s url_template=%s retries(d/u)=%d/%d",
+        len(args.post_id),
+        args.csv_path,
+        args.metadata_parquet,
+        args.base_url_template,
+        int(args.download_retries),
+        int(args.upload_retries),
+    )
+
     requested_posts: Optional[Set[str]] = set(args.post_id) if args.post_id else None
-    logging.info("开始加载检测 CSV: %s", args.csv_path)
+    logging.info("加载检测 CSV: %s", args.csv_path)
     try:
         detections = load_detection_samples(args.csv_path, requested_posts)
     except Exception as exc:
         logging.error("读取检测 CSV 失败: %s", exc)
         return
+    detection_row_count = sum(len(rows) for rows in detections.values())
+    logging.info(
+        "检测加载完成: post=%d 样本行=%d",
+        len(detections),
+        detection_row_count,
+    )
     if not detections:
         logging.warning("未读取到有效检测行，退出")
         return
 
-    logging.info("开始加载 metadata parquet: %s", args.metadata_parquet)
+    logging.info("加载 metadata parquet: %s", args.metadata_parquet)
     try:
         download_counts = load_download_counts(args.metadata_parquet)
     except Exception as exc:
         logging.error("读取 metadata parquet 失败: %s", exc)
         return
+    logging.info("metadata 加载完成: post=%d", len(download_counts))
 
     candidate_posts = sorted(detections.keys())
     if args.max_posts > 0:
@@ -694,20 +887,27 @@ def process_posts(args: argparse.Namespace) -> None:
     download_max_inflight = max(download_workers, int(args.download_max_inflight))
     process_max_inflight = max(process_workers, int(args.process_max_inflight))
     upload_max_inflight = max(upload_workers, int(args.upload_max_inflight))
-    global_download_max_inflight = max(download_workers, download_max_inflight * post_workers)
-    global_process_max_inflight = max(process_workers, process_max_inflight * post_workers)
+    global_download_max_inflight = max(
+        download_workers, download_max_inflight * post_workers
+    )
+    global_process_max_inflight = max(
+        process_workers, process_max_inflight * post_workers
+    )
     global_upload_max_inflight = max(upload_workers, upload_max_inflight * post_workers)
 
     logging.info(
-        "并发配置: post_workers=%d | download=%d(post_inflight=%d,global=%d) process=%d(post_inflight=%d,global=%d) upload=%d(post_inflight=%d,global=%d)",
+        "并发: post=%d download=%d process=%d upload=%d",
         post_workers,
         download_workers,
+        process_workers,
+        upload_workers,
+    )
+    logging.debug(
+        "并发细节: download_inflight=%d global=%d process_inflight=%d global=%d upload_inflight=%d global=%d",
         download_max_inflight,
         global_download_max_inflight,
-        process_workers,
         process_max_inflight,
         global_process_max_inflight,
-        upload_workers,
         upload_max_inflight,
         global_upload_max_inflight,
     )
@@ -727,10 +927,10 @@ def process_posts(args: argparse.Namespace) -> None:
         adapter_retries=int(args.http_adapter_retries),
     )
 
-    download_executor = ThreadPoolExecutor(max_workers=download_workers)
-    upload_executor = ThreadPoolExecutor(max_workers=upload_workers)
-    process_executor = ProcessPoolExecutor(max_workers=process_workers) if not args.dry_run else None
-    post_executor = ThreadPoolExecutor(max_workers=post_workers)
+    download_executor: Optional[ThreadPoolExecutor] = None
+    upload_executor: Optional[ThreadPoolExecutor] = None
+    process_executor: Optional[ProcessPoolExecutor] = None
+    post_executor: Optional[ThreadPoolExecutor] = None
 
     keep_box = KeepBoxNorm(ymin=0.0, xmin=0.0, ymax=1.0, xmax=1.0)
     cfg = CropConfig()
@@ -744,6 +944,11 @@ def process_posts(args: argparse.Namespace) -> None:
 
     def process_single_post(post_id: str) -> None:
         """处理单个 post（在共享执行器上并发执行）。"""
+        assert download_executor is not None
+        assert upload_executor is not None
+        download_executor_local = download_executor
+        upload_executor_local = upload_executor
+
         local_uploaded = 0
         local_failed = 0
         local_skipped = 0
@@ -798,7 +1003,7 @@ def process_posts(args: argparse.Namespace) -> None:
                     pending_indices.append(idx)
 
             if not pending_indices:
-                logging.info("post=%s 全部已上传，跳过", post_id)
+                logging.debug("post=%s 全部已上传，跳过", post_id)
                 return
 
             sample_rows = detections.get(post_id, {})
@@ -808,10 +1013,12 @@ def process_posts(args: argparse.Namespace) -> None:
                 if row is not None and row.has_watermark and row.bboxes:
                     sample_required_indices.append(idx)
 
-            download_indices = sorted(set(pending_indices).union(set(sample_required_indices)))
+            download_indices = sorted(
+                set(pending_indices).union(set(sample_required_indices))
+            )
 
-            logging.info(
-                "处理 post=%s, downloaded_count=%d, 待上传=%d, 样本候选=%d, 下载任务=%d",
+            logging.debug(
+                "post=%s downloaded_count=%d pending=%d samples=%d downloads=%d",
                 post_id,
                 image_count,
                 len(pending_indices),
@@ -819,7 +1026,11 @@ def process_posts(args: argparse.Namespace) -> None:
                 len(download_indices),
             )
             if args.dry_run:
-                logging.info("[dry-run] post=%s 将下载索引数量=%d", post_id, len(download_indices))
+                logging.debug(
+                    "[dry-run] post=%s downloads=%d",
+                    post_id,
+                    len(download_indices),
+                )
                 return
 
             image_bytes_map: Dict[int, bytes] = {}
@@ -837,7 +1048,9 @@ def process_posts(args: argparse.Namespace) -> None:
                     url = build_url(args.base_url_template, post_id, idx)
                     download_submit_sem.acquire()
                     try:
-                        future = download_executor.submit(download_client.download, url)
+                        future = download_executor_local.submit(
+                            download_client.download, url
+                        )
                     except Exception:
                         download_submit_sem.release()
                         raise
@@ -846,7 +1059,9 @@ def process_posts(args: argparse.Namespace) -> None:
                 if not pending_downloads:
                     break
 
-                done, _ = wait(list(pending_downloads.keys()), return_when=FIRST_COMPLETED)
+                done, _ = wait(
+                    list(pending_downloads.keys()), return_when=FIRST_COMPLETED
+                )
                 for future in done:
                     idx = pending_downloads.pop(future)
                     download_submit_sem.release()
@@ -921,11 +1136,19 @@ def process_posts(args: argparse.Namespace) -> None:
 
                     image_bytes_map[idx] = payload
                     if idx in pending_indices:
-                        image_meta_by_index[idx] = ImageMeta(image_id=f"{post_id}_{idx}", width=width, height=height)
+                        image_meta_by_index[idx] = ImageMeta(
+                            image_id=f"{post_id}_{idx}", width=width, height=height
+                        )
 
-            image_meta_list = [image_meta_by_index[idx] for idx in pending_indices if idx in image_meta_by_index]
+            image_meta_list = [
+                image_meta_by_index[idx]
+                for idx in pending_indices
+                if idx in image_meta_by_index
+            ]
             if not image_meta_list:
-                logging.warning("post=%s 无可处理图片（下载/解析均失败），跳过", post_id)
+                logging.warning(
+                    "post=%s 无可处理图片（下载/解析均失败），跳过", post_id
+                )
                 return
 
             samples = build_sample_detections(post_id, sample_rows, image_bytes_map)
@@ -936,8 +1159,8 @@ def process_posts(args: argparse.Namespace) -> None:
                 cfg=cfg,
                 post_id=post_id,
             )
-            logging.info(
-                "post=%s 策略完成: 样本数=%d, 置信度=%s, 说明=%s",
+            logging.debug(
+                "post=%s policy: samples=%d confidence=%s notes=%s",
                 post_id,
                 policy.sample_count,
                 policy.confidence,
@@ -958,7 +1181,11 @@ def process_posts(args: argparse.Namespace) -> None:
                     try:
                         success, upload_key, upload_error = upload_future.result()
                     except Exception as exc:
-                        success, upload_key, upload_error = False, ctx["upload_key"], str(exc)
+                        success, upload_key, upload_error = (
+                            False,
+                            ctx["upload_key"],
+                            str(exc),
+                        )
 
                     crop_logger.append(
                         {
@@ -969,7 +1196,9 @@ def process_posts(args: argparse.Namespace) -> None:
                             "applied": ctx["applied_actual"],
                             "steps": ctx["steps"],
                             "crop_rect_norm": ctx["crop_rect_norm"],
-                            "reason": ctx["plan_reason"] if upload_error is None else f"{ctx['plan_reason']}; 上传失败: {upload_error}",
+                            "reason": ctx["plan_reason"]
+                            if upload_error is None
+                            else f"{ctx['plan_reason']}; 上传失败: {upload_error}",
                             "score": ctx["score"],
                             "confidence": ctx["confidence"],
                             "upload_key": upload_key,
@@ -999,7 +1228,9 @@ def process_posts(args: argparse.Namespace) -> None:
                             }
                         )
                         with state_lock:
-                            uploaded_state.add(make_state_token(ctx["post_id"], ctx["image_index"]))
+                            uploaded_state.add(
+                                make_state_token(ctx["post_id"], ctx["image_index"])
+                            )
                     else:
                         local_failed += 1
                         failed_logger.append(
@@ -1022,7 +1253,12 @@ def process_posts(args: argparse.Namespace) -> None:
                     try:
                         proc_result = proc_future.result()
                     except Exception as exc:
-                        proc_result = {"ok": False, "payload": None, "applied": False, "error": str(exc)}
+                        proc_result = {
+                            "ok": False,
+                            "payload": None,
+                            "applied": False,
+                            "error": str(exc),
+                        }
 
                     if not bool(proc_result.get("ok")):
                         local_failed += 1
@@ -1084,7 +1320,7 @@ def process_posts(args: argparse.Namespace) -> None:
                     }
                     upload_submit_sem.acquire()
                     try:
-                        upload_future = upload_executor.submit(
+                        upload_future = upload_executor_local.submit(
                             uploader.upload,
                             ctx["post_id"],
                             ctx["image_index"],
@@ -1110,7 +1346,9 @@ def process_posts(args: argparse.Namespace) -> None:
                     upload_futures[upload_future] = upload_ctx
 
                     while len(upload_futures) >= upload_max_inflight:
-                        done_upload, _ = wait(list(upload_futures.keys()), return_when=FIRST_COMPLETED)
+                        done_upload, _ = wait(
+                            list(upload_futures.keys()), return_when=FIRST_COMPLETED
+                        )
                         drain_upload_futures(done_upload)
 
             for idx in pending_indices:
@@ -1130,7 +1368,10 @@ def process_posts(args: argparse.Namespace) -> None:
                     confidence_value = "low"
                 else:
                     plan_applied = bool(plan.applied)
-                    step_list = [{"direction": step.direction, "cut_ratio": step.cut_ratio} for step in plan.steps]
+                    step_list = [
+                        {"direction": step.direction, "cut_ratio": step.cut_ratio}
+                        for step in plan.steps
+                    ]
                     rect_norm = list(plan.crop_rect_norm)
                     plan_reason = plan.reason
                     score_value = float(plan.score)
@@ -1156,7 +1397,9 @@ def process_posts(args: argparse.Namespace) -> None:
                 }
 
                 while len(proc_futures) >= process_max_inflight:
-                    done_proc, _ = wait(list(proc_futures.keys()), return_when=FIRST_COMPLETED)
+                    done_proc, _ = wait(
+                        list(proc_futures.keys()), return_when=FIRST_COMPLETED
+                    )
                     drain_proc_futures(done_proc)
 
                 process_submit_sem.acquire()
@@ -1179,11 +1422,15 @@ def process_posts(args: argparse.Namespace) -> None:
                 proc_futures[proc_future] = proc_ctx
 
             while proc_futures:
-                done_proc, _ = wait(list(proc_futures.keys()), return_when=FIRST_COMPLETED)
+                done_proc, _ = wait(
+                    list(proc_futures.keys()), return_when=FIRST_COMPLETED
+                )
                 drain_proc_futures(done_proc)
 
             while upload_futures:
-                done_upload, _ = wait(list(upload_futures.keys()), return_when=FIRST_COMPLETED)
+                done_upload, _ = wait(
+                    list(upload_futures.keys()), return_when=FIRST_COMPLETED
+                )
                 drain_upload_futures(done_upload)
         except Exception as exc:
             local_failed += 1
@@ -1199,17 +1446,63 @@ def process_posts(args: argparse.Namespace) -> None:
                 }
             )
         finally:
-            stats.add(uploaded=local_uploaded, failed=local_failed, skipped=local_skipped)
+            stats.add(
+                uploaded=local_uploaded, failed=local_failed, skipped=local_skipped
+            )
+
+    total_candidate_posts = len(candidate_posts)
+    progress_interval = (
+        total_candidate_posts
+        if total_candidate_posts < 50
+        else max(50, total_candidate_posts // 20)
+    )
+    progress_time_interval = 30.0
 
     try:
-        post_futures = [post_executor.submit(process_single_post, post_id) for post_id in candidate_posts]
+        download_executor = ThreadPoolExecutor(max_workers=download_workers)
+        upload_executor = ThreadPoolExecutor(max_workers=upload_workers)
+        process_executor = (
+            ProcessPoolExecutor(max_workers=process_workers)
+            if not args.dry_run
+            else None
+        )
+        post_executor = ThreadPoolExecutor(max_workers=post_workers)
+
+        post_futures = [
+            post_executor.submit(process_single_post, post_id)
+            for post_id in candidate_posts
+        ]
+        completed_posts = 0
+        last_progress_time = time.monotonic()
         for post_future in as_completed(post_futures):
             post_future.result()
+            completed_posts += 1
+            now = time.monotonic()
+            if (
+                completed_posts % progress_interval == 0
+                or completed_posts == total_candidate_posts
+                or now - last_progress_time >= progress_time_interval
+            ):
+                total_posts, total_uploaded, total_failed, total_skipped = (
+                    stats.snapshot()
+                )
+                logging.info(
+                    "进度: %d/%d post, 成功=%d 失败=%d 跳过=%d",
+                    completed_posts,
+                    total_candidate_posts,
+                    total_uploaded,
+                    total_failed,
+                    total_skipped,
+                )
+                last_progress_time = now
     finally:
         download_client.close()
-        post_executor.shutdown(wait=True)
-        download_executor.shutdown(wait=True)
-        upload_executor.shutdown(wait=True)
+        if post_executor is not None:
+            post_executor.shutdown(wait=True)
+        if download_executor is not None:
+            download_executor.shutdown(wait=True)
+        if upload_executor is not None:
+            upload_executor.shutdown(wait=True)
         if process_executor is not None:
             process_executor.shutdown(wait=True)
 

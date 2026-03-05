@@ -8,6 +8,7 @@ __pycache__/
 venv/
 env/
 lost+found/
+cut/
 
 # Local environment files
 .env

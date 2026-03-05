@@ -1,0 +1,14 @@
+# Runtime dependencies for this repository
+boto3
+botocore
+pandas
+pillow
+pyarrow
+python-dotenv
+requests
+tqdm
+
+# Optional dev tools (install as needed)
+# pytest
+# ruff
+# mypy
