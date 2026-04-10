@@ -9,6 +9,7 @@ venv/
 env/
 lost+found/
 cut/
+output*/
 
 # Local environment files
 .env
