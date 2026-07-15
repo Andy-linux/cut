@@ -5,12 +5,14 @@ import argparse
 import ast
 import csv
 import gc
+import hashlib
 import io
 import json
 import logging
 import multiprocessing
 import os
 import random
+import re
 import threading
 import time
 from concurrent.futures import (
@@ -18,13 +20,12 @@ from concurrent.futures import (
     Future,
     ProcessPoolExecutor,
     ThreadPoolExecutor,
-    as_completed,
     wait,
 )
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple, cast
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Set, Tuple, cast
 
 import pandas as pd
 import requests
@@ -64,6 +65,8 @@ REQUIRED_R2_ENV_KEYS = (
     "R2_SECRET_ACCESS_KEY",
     "R2_BUCKET",
 )
+R2_KEY_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._=-]*$")
+CUT_700W_POLICY_PRESET = "cut_700w"
 
 
 def load_env_file() -> Optional[Path]:
@@ -228,6 +231,9 @@ def parse_args() -> argparse.Namespace:
         )
         default_upload_workers = get_env_int("POST_CROP_UPLOAD_WORKERS", 128)
         default_post_workers = get_env_int("POST_CROP_POST_WORKERS", 6)
+        default_post_max_inflight = get_env_int(
+            "POST_CROP_POST_MAX_INFLIGHT", max(1, default_post_workers * 2)
+        )
         default_download_max_inflight = get_env_int(
             "POST_CROP_DOWNLOAD_MAX_INFLIGHT", 512
         )
@@ -270,6 +276,12 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=default_max_posts,
         help="最多处理多少个 post，0 表示不限制",
+    )
+    parser.add_argument(
+        "--policy-preset",
+        choices=[CUT_700W_POLICY_PRESET],
+        default=get_env_str("POST_CROP_POLICY_PRESET", CUT_700W_POLICY_PRESET),
+        help="裁切策略预设；cut_700w 固定上9%%/下15%%/左10%%/右10%%",
     )
     parser.add_argument(
         "--post-id", action="append", default=[], help="仅处理指定 post_id，可重复传入"
@@ -321,6 +333,12 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=default_post_workers,
         help="并行处理 post 数",
+    )
+    parser.add_argument(
+        "--post-max-inflight",
+        type=int,
+        default=default_post_max_inflight,
+        help="post 任务全局最大在途 Future 数，防止一次提交全部 post",
     )
     parser.add_argument(
         "--download-max-inflight",
@@ -377,6 +395,21 @@ def parse_args() -> argparse.Namespace:
         help="R2 对象前缀",
     )
     parser.add_argument(
+        "--expected-r2-bucket",
+        default=get_env_str("POST_CROP_EXPECTED_R2_BUCKET"),
+        help="生产上传前独立确认的目标 bucket；非 dry-run 必填",
+    )
+    parser.add_argument(
+        "--expected-r2-endpoint",
+        default=get_env_str("POST_CROP_EXPECTED_R2_ENDPOINT"),
+        help="生产上传前独立确认的 R2 endpoint；非 dry-run 必填",
+    )
+    parser.add_argument(
+        "--expected-r2-prefix",
+        default=get_env_str("POST_CROP_EXPECTED_R2_PREFIX"),
+        help="生产上传前独立确认的对象前缀；非 dry-run 必填",
+    )
+    parser.add_argument(
         "--state-file",
         default=get_env_str("POST_CROP_STATE_FILE", "post_crop_uploaded_state.jsonl"),
         help="成功上传状态文件 JSONL",
@@ -396,10 +429,18 @@ def parse_args() -> argparse.Namespace:
         default=get_env_str("POST_CROP_CROP_LOG", "post_crop_croplog.jsonl"),
         help="裁切信息日志 JSONL",
     )
+    parser.add_argument(
+        "--adopt-legacy-state",
+        action="store_true",
+        help="显式把目标未知的旧状态绑定到已确认 bucket/prefix；仅在核验旧状态来源后使用",
+    )
     parser.add_argument("--force", action="store_true", help="忽略历史状态，强制重传")
     parser.add_argument("--verbose", action="store_true", help="输出更详细日志")
 
     args = parser.parse_args()
+
+    if args.force and args.adopt_legacy_state:
+        parser.error("--force 与 --adopt-legacy-state 不能同时使用")
 
     required_values = {
         "csv_path": "POST_CROP_CSV_PATH",
@@ -420,6 +461,35 @@ def parse_args() -> argparse.Namespace:
         missing_r2 = [key for key in REQUIRED_R2_ENV_KEYS if not get_env_str(key)]
         if missing_r2:
             parser.error("缺少 R2 环境变量: " + ", ".join(missing_r2))
+        missing_confirmations = []
+        if not args.expected_r2_bucket:
+            missing_confirmations.append("POST_CROP_EXPECTED_R2_BUCKET")
+        if not args.expected_r2_endpoint:
+            missing_confirmations.append("POST_CROP_EXPECTED_R2_ENDPOINT")
+        if not args.expected_r2_prefix:
+            missing_confirmations.append("POST_CROP_EXPECTED_R2_PREFIX")
+        if missing_confirmations:
+            parser.error("缺少 R2 目标确认配置: " + ", ".join(missing_confirmations))
+
+    try:
+        args.r2_prefix = validate_r2_prefix(args.r2_prefix)
+        if not args.dry_run:
+            account_id = get_env_str("R2_ACCOUNT_ID", "") or ""
+            actual_endpoint = get_env_str("R2_ENDPOINT") or (
+                f"https://{account_id}.r2.cloudflarestorage.com"
+            )
+            validate_endpoint_confirmation(
+                actual_endpoint,
+                args.expected_r2_endpoint,
+            )
+            validate_destination_confirmation(
+                get_env_str("R2_BUCKET", "") or "",
+                args.r2_prefix,
+                args.expected_r2_bucket,
+                args.expected_r2_prefix,
+            )
+    except ValueError as exc:
+        parser.error(str(exc))
 
     setattr(args, "_loaded_env_path", str(loaded_env_path) if loaded_env_path else "")
     return args
@@ -522,12 +592,19 @@ def load_detection_samples(
             has_watermark = parse_bool(row.get("has_watermark"))
             bboxes = parse_bboxes(row.get("bboxes"))
             post_rows = result.setdefault(post_id, {})
-            post_rows[image_index] = DetectionRow(
+            detection_row = DetectionRow(
                 post_id=post_id,
                 image_index=image_index,
                 has_watermark=has_watermark,
                 bboxes=bboxes,
             )
+            existing = post_rows.get(image_index)
+            if existing is not None and existing != detection_row:
+                raise ValueError(
+                    "检测 CSV 存在冲突重复行: "
+                    f"custom_id={post_id}_{image_index}"
+                )
+            post_rows[image_index] = detection_row
     if skipped_invalid_custom_id > 0:
         logging.warning(
             "检测 CSV 中有 %d 行 custom_id 非法，已跳过", skipped_invalid_custom_id
@@ -537,16 +614,22 @@ def load_detection_samples(
 
 def load_download_counts(parquet_path: str) -> Dict[str, int]:
     """从 parquet 读取 post 的 downloaded_count。"""
-    df = pd.read_parquet(parquet_path)
-    post_col = find_first_column(df.columns.tolist(), ["post_id", "id", "postid"])
+    try:
+        import pyarrow.dataset as parquet_dataset
+    except Exception as exc:
+        raise RuntimeError(f"读取 parquet schema 需要 pyarrow: {exc}") from exc
+
+    columns = list(parquet_dataset.dataset(parquet_path, format="parquet").schema.names)
+    post_col = find_first_column(columns, ["post_id", "id", "postid"])
     count_col = find_first_column(
-        df.columns.tolist(), ["downloaded_count", "download_count"]
+        columns, ["downloaded_count", "download_count"]
     )
     if post_col is None or count_col is None:
         raise ValueError(
             "parquet 缺少 post_id/id 或 downloaded_count/download_count 列"
         )
 
+    df = pd.read_parquet(parquet_path, columns=[post_col, count_col])
     sub = df[[post_col, count_col]].copy()
     counts: Dict[str, int] = {}
     for _, row in sub.iterrows():
@@ -559,6 +642,12 @@ def load_download_counts(parquet_path: str) -> Dict[str, int]:
             count = int(cast(Any, count_value))
         except (TypeError, ValueError):
             continue
+        existing = counts.get(post_id)
+        if existing is not None and existing != count:
+            raise ValueError(
+                "metadata 存在冲突 downloaded_count: "
+                f"post_id={post_id!r}, values={existing}/{count}"
+            )
         counts[post_id] = count
     return counts
 
@@ -640,18 +729,115 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def make_state_token(post_id: str, image_index: int) -> str:
-    """构建状态键。"""
-    return f"{post_id}\t{image_index}"
+def build_destination_id(endpoint: str, bucket: str) -> str:
+    """基于非敏感 R2 目标信息生成稳定身份。"""
+    normalized_endpoint = endpoint.strip().rstrip("/")
+    normalized_bucket = bucket.strip()
+    if not normalized_endpoint or not normalized_bucket:
+        raise ValueError("R2 endpoint 和 bucket 不能为空")
+    raw = f"{normalized_endpoint}\n{normalized_bucket}".encode("utf-8")
+    return "r2:" + hashlib.sha256(raw).hexdigest()
 
 
-def load_uploaded_state(state_file: str) -> Set[str]:
-    """从状态文件加载已成功上传项。"""
+def validate_r2_prefix(prefix: str) -> str:
+    """校验 R2 前缀，避免静默归一化导致写入意外路径。"""
+    if not isinstance(prefix, str) or not prefix:
+        raise ValueError("R2 prefix 不能为空")
+    if prefix != prefix.strip():
+        raise ValueError("R2 prefix 不能包含首尾空白")
+    if prefix.startswith("/") or prefix.endswith("/"):
+        raise ValueError("R2 prefix 不能以 / 开头或结尾")
+    if "\\" in prefix:
+        raise ValueError("R2 prefix 不能包含反斜杠")
+
+    segments = prefix.split("/")
+    if any(
+        not segment
+        or segment in {".", ".."}
+        or R2_KEY_SEGMENT_RE.fullmatch(segment) is None
+        for segment in segments
+    ):
+        raise ValueError(
+            "R2 prefix 只能由安全路径段组成，段内允许字母、数字、点、下划线、等号和连字符"
+        )
+    return prefix
+
+
+def build_r2_key(prefix: str, post_id: str, image_index: int) -> str:
+    """按固定合约生成 `{prefix}/{post_id}/{image_index}.webp`。"""
+    safe_prefix = validate_r2_prefix(prefix)
+    if (
+        not isinstance(post_id, str)
+        or post_id in {"", ".", ".."}
+        or post_id != post_id.strip()
+        or R2_KEY_SEGMENT_RE.fullmatch(post_id) is None
+    ):
+        raise ValueError(f"post_id 不能安全用于 R2 key: {post_id!r}")
+    if isinstance(image_index, bool) or not isinstance(image_index, int) or image_index < 0:
+        raise ValueError(f"image_index 必须是非负整数: {image_index!r}")
+    return f"{safe_prefix}/{post_id}/{image_index}.webp"
+
+
+def validate_destination_confirmation(
+    actual_bucket: str,
+    actual_prefix: str,
+    expected_bucket: str,
+    expected_prefix: str,
+) -> None:
+    """要求运行目标与操作者独立声明的期望目标完全一致。"""
+    actual_bucket = actual_bucket.strip()
+    expected_bucket = expected_bucket.strip()
+    if not expected_bucket:
+        raise ValueError("expected R2 bucket 不能为空")
+    if actual_bucket != expected_bucket:
+        raise ValueError(
+            f"R2 bucket 与 expected bucket 不一致: actual={actual_bucket!r}, expected={expected_bucket!r}"
+        )
+
+    safe_actual_prefix = validate_r2_prefix(actual_prefix)
+    safe_expected_prefix = validate_r2_prefix(expected_prefix)
+    if safe_actual_prefix != safe_expected_prefix:
+        raise ValueError(
+            "R2 prefix 与 expected prefix 不一致: "
+            f"actual={safe_actual_prefix!r}, expected={safe_expected_prefix!r}"
+        )
+
+
+def validate_endpoint_confirmation(
+    actual_endpoint: str, expected_endpoint: str
+) -> None:
+    """确认实际 endpoint，防止同名 bucket 被写到错误 R2 account。"""
+    normalized_actual = actual_endpoint.strip().rstrip("/")
+    normalized_expected = expected_endpoint.strip().rstrip("/")
+    if not normalized_expected:
+        raise ValueError("expected R2 endpoint 不能为空")
+    if normalized_actual != normalized_expected:
+        raise ValueError(
+            "R2 endpoint 与 expected endpoint 不一致: "
+            f"actual={normalized_actual!r}, expected={normalized_expected!r}"
+        )
+
+
+def make_state_token(destination_id: str, upload_key: str) -> bytes:
+    """构建绑定目标和 key 的紧凑状态摘要，控制千万级集合内存。"""
+    raw = f"{destination_id}\n{upload_key}".encode("utf-8")
+    return hashlib.blake2b(raw, digest_size=16).digest()
+
+
+def load_uploaded_state(
+    state_file: str,
+    destination_id: str,
+    adopt_legacy: bool = False,
+    expected_prefix: Optional[str] = None,
+) -> Set[bytes]:
+    """加载当前目标状态；旧状态只有显式采用且 key 完全匹配时才生效。"""
     state_path = Path(state_file)
-    uploaded: Set[str] = set()
+    uploaded: Set[bytes] = set()
     if not state_path.exists():
         return uploaded
 
+    legacy_count = 0
+    adopted_legacy_count = 0
     with open(state_path, "r", encoding="utf-8") as fp:
         for line in fp:
             text = line.strip()
@@ -662,15 +848,37 @@ def load_uploaded_state(state_file: str) -> Set[str]:
             except json.JSONDecodeError:
                 continue
 
-            post_id = str(record.get("post_id", "")).strip()
-            image_index = record.get("image_index")
-            if not post_id:
+            record_destination = str(record.get("destination_id", "")).strip()
+            upload_key = str(record.get("upload_key", "")).strip()
+            if not record_destination:
+                legacy_count += 1
+                if adopt_legacy and expected_prefix:
+                    post_id = str(record.get("post_id", "")).strip()
+                    try:
+                        image_index = int(record.get("image_index"))
+                        expected_key = build_r2_key(
+                            expected_prefix, post_id, image_index
+                        )
+                    except (TypeError, ValueError):
+                        continue
+                    if upload_key == expected_key:
+                        uploaded.add(make_state_token(destination_id, upload_key))
+                        adopted_legacy_count += 1
                 continue
-            try:
-                idx = int(image_index)
-            except (TypeError, ValueError):
+            if record_destination != destination_id or not upload_key:
                 continue
-            uploaded.add(make_state_token(post_id, idx))
+            uploaded.add(make_state_token(record_destination, upload_key))
+    if adopted_legacy_count:
+        logging.warning(
+            "已显式采用 %d/%d 条旧版状态并绑定到当前确认目标",
+            adopted_legacy_count,
+            legacy_count,
+        )
+    elif legacy_count:
+        logging.warning(
+            "状态文件中有 %d 条旧版记录缺少 R2 目标身份，已安全忽略",
+            legacy_count,
+        )
     return uploaded
 
 
@@ -685,31 +893,24 @@ class R2UploadClient:
         retry_base: float,
     ):
         self.dry_run = dry_run
-        self.r2_prefix = r2_prefix
+        self.r2_prefix = validate_r2_prefix(r2_prefix)
         self.max_pool_connections = max_pool_connections
         self.retry_base = retry_base
+        self.endpoint = ""
+        self.bucket = ""
+        self.destination_id = ""
         self._uploader = None
         self._init_uploader()
 
     def _init_uploader(self) -> None:
-        try:
-            import boto3
-            from botocore.client import Config
-        except Exception as exc:
-            if self.dry_run:
-                self._uploader = None
-                return
-            raise RuntimeError(f"无法初始化 R2 上传器，请安装 boto3/botocore: {exc}")
-
-        import os
-
-        account_id = os.environ.get("R2_ACCOUNT_ID")
-        access_key = os.environ.get("R2_ACCESS_KEY_ID")
-        secret_key = os.environ.get("R2_SECRET_ACCESS_KEY")
-        bucket = os.environ.get("R2_BUCKET")
-        endpoint = os.environ.get(
-            "R2_ENDPOINT", f"https://{account_id}.r2.cloudflarestorage.com"
+        account_id = get_env_str("R2_ACCOUNT_ID")
+        access_key = get_env_str("R2_ACCESS_KEY_ID")
+        secret_key = get_env_str("R2_SECRET_ACCESS_KEY")
+        bucket = get_env_str("R2_BUCKET")
+        default_endpoint = (
+            f"https://{account_id}.r2.cloudflarestorage.com" if account_id else None
         )
+        endpoint = get_env_str("R2_ENDPOINT", default_endpoint)
 
         if not self.dry_run and (
             not account_id or not access_key or not secret_key or not bucket
@@ -718,9 +919,23 @@ class R2UploadClient:
                 "缺少 R2 环境变量: R2_ACCOUNT_ID/R2_ACCESS_KEY_ID/R2_SECRET_ACCESS_KEY/R2_BUCKET"
             )
 
+        self.endpoint = (endpoint or "").strip().rstrip("/")
+        self.bucket = (bucket or "").strip()
+        if self.endpoint and self.bucket:
+            self.destination_id = build_destination_id(self.endpoint, self.bucket)
+
+        if self.dry_run:
+            return
+
+        try:
+            import boto3
+            from botocore.client import Config
+        except Exception as exc:
+            raise RuntimeError(f"无法初始化 R2 上传器，请安装 boto3/botocore: {exc}")
+
         client = boto3.client(
             "s3",
-            endpoint_url=endpoint,
+            endpoint_url=self.endpoint,
             aws_access_key_id=access_key,
             aws_secret_access_key=secret_key,
             region_name="auto",
@@ -730,14 +945,11 @@ class R2UploadClient:
                 max_pool_connections=max(1, self.max_pool_connections),
             ),
         )
-        self._uploader = {"client": client, "bucket": bucket}
+        self._uploader = {"client": client, "bucket": self.bucket}
 
     def make_key(self, post_id: str, image_index: int) -> str:
         """生成 R2 对象键。"""
-        base = f"{post_id}/{image_index}.webp"
-        if self.r2_prefix:
-            return f"{self.r2_prefix.rstrip('/')}/{base}"
-        return base
+        return build_r2_key(self.r2_prefix, post_id, image_index)
 
     def upload(
         self,
@@ -780,6 +992,13 @@ class R2UploadClient:
         return False, key, "上传器未初始化"
 
 
+def read_oriented_image_size(image_bytes: bytes) -> Tuple[int, int]:
+    """读取应用 EXIF 方向后的图片尺寸，保持规划与实际编码一致。"""
+    with Image.open(io.BytesIO(image_bytes)) as image:
+        oriented = ImageOps.exif_transpose(image)
+        return oriented.size
+
+
 def build_sample_detections(
     post_id: str,
     detection_rows: Dict[int, DetectionRow],
@@ -795,8 +1014,7 @@ def build_sample_detections(
         if image_bytes is None:
             continue
         try:
-            with Image.open(io.BytesIO(image_bytes)) as img:
-                width, height = img.size
+            width, height = read_oriented_image_size(image_bytes)
         except Exception as exc:
             logging.warning(
                 "post=%s 样本图解码失败: image_index=%d, error=%s",
@@ -825,32 +1043,82 @@ def crop_encode_worker(task: Dict[str, Any]) -> Dict[str, Any]:
     webp_method = int(task.get("webp_method", 6))
 
     try:
-        if not should_apply or not rect_norm:
-            return {"ok": True, "payload": image_bytes, "applied": False, "error": None}
-
         with Image.open(io.BytesIO(image_bytes)) as image:
+            applied = bool(should_apply and rect_norm)
+            exif_orientation = image.getexif().get(274, 1)
+            if (
+                not applied
+                and image.format == "WEBP"
+                and exif_orientation in (None, 1)
+            ):
+                return {
+                    "ok": True,
+                    "payload": image_bytes,
+                    "applied": False,
+                    "error": None,
+                }
+
             image = ImageOps.exif_transpose(image)
-            width, height = image.size
-            top, left, bottom, right = rect_norm
-            x0 = max(0, min(width - 1, int(round(float(left) * width))))
-            y0 = max(0, min(height - 1, int(round(float(top) * height))))
-            x1 = max(x0 + 1, min(width, int(round(float(right) * width))))
-            y1 = max(y0 + 1, min(height, int(round(float(bottom) * height))))
-            cropped = image.crop((x0, y0, x1, y1))
-            if cropped.mode != "RGB":
-                cropped = cropped.convert("RGB")
+            output_image = image
+            if applied:
+                width, height = image.size
+                top, left, bottom, right = rect_norm
+                x0 = max(0, min(width - 1, int(round(float(left) * width))))
+                y0 = max(0, min(height - 1, int(round(float(top) * height))))
+                x1 = max(x0 + 1, min(width, int(round(float(right) * width))))
+                y1 = max(y0 + 1, min(height, int(round(float(bottom) * height))))
+                output_image = image.crop((x0, y0, x1, y1))
+            if output_image.mode != "RGB":
+                output_image = output_image.convert("RGB")
             out_buffer = io.BytesIO()
-            cropped.save(
+            output_image.save(
                 out_buffer, format="WEBP", quality=webp_quality, method=webp_method
             )
             return {
                 "ok": True,
                 "payload": out_buffer.getvalue(),
-                "applied": True,
+                "applied": applied,
                 "error": None,
             }
     except Exception as exc:
         return {"ok": False, "payload": None, "applied": False, "error": str(exc)}
+
+
+def allocate_per_post_inflight(global_limit: int, post_workers: int) -> int:
+    """把阶段全局在途上限均摊为每个 post 的局部窗口。"""
+    safe_global_limit = max(1, int(global_limit))
+    safe_post_workers = max(1, int(post_workers))
+    return max(1, safe_global_limit // safe_post_workers)
+
+
+def iter_bounded_futures(
+    executor: ThreadPoolExecutor,
+    function: Callable[[Any], Any],
+    items: Iterable[Any],
+    max_inflight: int,
+) -> Iterator[Future]:
+    """按固定窗口提交任务，避免为全量 item 一次性创建 Future。"""
+    safe_max_inflight = max(1, int(max_inflight))
+    item_iter = iter(items)
+    pending: Set[Future] = set()
+    exhausted = False
+
+    while pending or not exhausted:
+        while not exhausted and len(pending) < safe_max_inflight:
+            try:
+                item = next(item_iter)
+            except StopIteration:
+                exhausted = True
+                break
+            pending.add(executor.submit(function, item))
+
+        if not pending:
+            break
+
+        done, not_done = wait(list(pending), return_when=FIRST_COMPLETED)
+        pending = set(not_done)
+        for future in done:
+            yield future
 
 
 def process_posts(args: argparse.Namespace) -> None:
@@ -915,31 +1183,62 @@ def process_posts(args: argparse.Namespace) -> None:
     crop_logger = JsonlAppendLogger(args.crop_log)
     state_logger = JsonlAppendLogger(args.state_file)
 
-    uploaded_state: Set[str] = set()
+    uploader = R2UploadClient(
+        dry_run=args.dry_run,
+        r2_prefix=args.r2_prefix,
+        max_pool_connections=max(1, int(args.r2_max_pool_connections)),
+        retry_base=float(args.upload_retry_base),
+    )
+    logging.info(
+        "R2 目标: endpoint=%s bucket=%s prefix=%s destination_id=%s",
+        uploader.endpoint or "(dry-run 未配置)",
+        uploader.bucket or "(dry-run 未配置)",
+        uploader.r2_prefix,
+        uploader.destination_id or "(dry-run 未配置)",
+    )
+    try:
+        for post_id in candidate_posts:
+            uploader.make_key(post_id, 0)
+    except ValueError as exc:
+        logging.error("R2 key 预检失败，未启动任何下载或上传: %s", exc)
+        return
+
+    uploaded_state: Set[bytes] = set()
     if args.force:
         logging.info("已启用 --force：忽略历史状态文件，全部重新上传")
+    elif args.dry_run or not uploader.destination_id:
+        logging.info("dry-run 或目标未完整配置：不复用历史上传状态")
     else:
-        uploaded_state = load_uploaded_state(args.state_file)
+        uploaded_state = load_uploaded_state(
+            args.state_file,
+            uploader.destination_id,
+            adopt_legacy=bool(args.adopt_legacy_state),
+            expected_prefix=uploader.r2_prefix,
+        )
         logging.info("已加载历史成功状态: %d 条", len(uploaded_state))
 
     download_workers = max(1, int(args.download_workers))
     process_workers = max(1, int(args.process_workers))
     upload_workers = max(1, int(args.upload_workers))
     post_workers = max(1, int(args.post_workers))
-    download_max_inflight = max(download_workers, int(args.download_max_inflight))
-    process_max_inflight = max(process_workers, int(args.process_max_inflight))
-    upload_max_inflight = max(upload_workers, int(args.upload_max_inflight))
-    global_download_max_inflight = max(
-        download_workers, download_max_inflight * post_workers
+    post_max_inflight = max(1, int(args.post_max_inflight))
+    global_download_max_inflight = max(1, int(args.download_max_inflight))
+    global_process_max_inflight = max(1, int(args.process_max_inflight))
+    global_upload_max_inflight = max(1, int(args.upload_max_inflight))
+    download_max_inflight = allocate_per_post_inflight(
+        global_download_max_inflight, post_workers
     )
-    global_process_max_inflight = max(
-        process_workers, process_max_inflight * post_workers
+    process_max_inflight = allocate_per_post_inflight(
+        global_process_max_inflight, post_workers
     )
-    global_upload_max_inflight = max(upload_workers, upload_max_inflight * post_workers)
+    upload_max_inflight = allocate_per_post_inflight(
+        global_upload_max_inflight, post_workers
+    )
 
     logging.info(
-        "并发: post=%d download=%d process=%d upload=%d",
+        "并发: post_workers=%d post_inflight=%d download=%d process=%d upload=%d",
         post_workers,
+        post_max_inflight,
         download_workers,
         process_workers,
         upload_workers,
@@ -954,12 +1253,6 @@ def process_posts(args: argparse.Namespace) -> None:
         global_upload_max_inflight,
     )
 
-    uploader = R2UploadClient(
-        dry_run=args.dry_run,
-        r2_prefix=args.r2_prefix,
-        max_pool_connections=max(1, int(args.r2_max_pool_connections)),
-        retry_base=float(args.upload_retry_base),
-    )
     download_client = DownloadClient(
         pool_connections=max(1, int(args.http_pool_connections)),
         connect_timeout=float(args.download_connect_timeout),
@@ -976,6 +1269,14 @@ def process_posts(args: argparse.Namespace) -> None:
 
     keep_box = KeepBoxNorm(ymin=0.0, xmin=0.0, ymax=1.0, xmax=1.0)
     cfg = CropConfig()
+    logging.info(
+        "裁切策略: preset=%s caps(top/bottom/left/right)=%.0f%%/%.0f%%/%.0f%%/%.0f%%",
+        args.policy_preset,
+        cfg.max_cut_top_ratio * 100.0,
+        cfg.max_cut_bottom_ratio * 100.0,
+        cfg.max_cut_left_ratio * 100.0,
+        cfg.max_cut_right_ratio * 100.0,
+    )
     state_lock = threading.Lock()
     stats = ThreadSafeStats()
     download_submit_sem = threading.Semaphore(global_download_max_inflight)
@@ -1022,7 +1323,8 @@ def process_posts(args: argparse.Namespace) -> None:
             all_indices = list(range(image_count))
             pending_indices: List[int] = []
             for idx in all_indices:
-                token = make_state_token(post_id, idx)
+                upload_key = uploader.make_key(post_id, idx)
+                token = make_state_token(uploader.destination_id, upload_key)
                 already_uploaded = False
                 if not args.force:
                     with state_lock:
@@ -1030,7 +1332,6 @@ def process_posts(args: argparse.Namespace) -> None:
 
                 if already_uploaded:
                     local_skipped += 1
-                    upload_key = uploader.make_key(post_id, idx)
                     crop_logger.append(
                         {
                             "time": now_iso(),
@@ -1158,8 +1459,7 @@ def process_posts(args: argparse.Namespace) -> None:
                         continue
 
                     try:
-                        with Image.open(io.BytesIO(payload)) as img:
-                            width, height = img.size
+                        width, height = read_oriented_image_size(payload)
                     except Exception as exc:
                         if idx in pending_indices:
                             local_failed += 1
@@ -1272,6 +1572,8 @@ def process_posts(args: argparse.Namespace) -> None:
                                 "upload_key": upload_key,
                                 "bytes": len(ctx["payload"]),
                                 "cropped": ctx["applied_actual"],
+                                "r2_bucket": uploader.bucket,
+                                "destination_id": uploader.destination_id,
                             }
                         )
                         state_logger.append(
@@ -1281,11 +1583,14 @@ def process_posts(args: argparse.Namespace) -> None:
                                 "image_index": ctx["image_index"],
                                 "image_id": ctx["image_id"],
                                 "upload_key": upload_key,
+                                "r2_endpoint": uploader.endpoint,
+                                "r2_bucket": uploader.bucket,
+                                "destination_id": uploader.destination_id,
                             }
                         )
                         with state_lock:
                             uploaded_state.add(
-                                make_state_token(ctx["post_id"], ctx["image_index"])
+                                make_state_token(uploader.destination_id, upload_key)
                             )
                     else:
                         local_failed += 1
@@ -1542,13 +1847,14 @@ def process_posts(args: argparse.Namespace) -> None:
         )
         post_executor = ThreadPoolExecutor(max_workers=post_workers)
 
-        post_futures = [
-            post_executor.submit(process_single_post, post_id)
-            for post_id in candidate_posts
-        ]
         completed_posts = 0
         last_progress_time = time.monotonic()
-        for post_future in as_completed(post_futures):
+        for post_future in iter_bounded_futures(
+            post_executor,
+            process_single_post,
+            candidate_posts,
+            max_inflight=post_max_inflight,
+        ):
             post_future.result()
             completed_posts += 1
             now = time.monotonic()
