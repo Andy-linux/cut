@@ -250,7 +250,7 @@ def test_no_crop_branch_still_outputs_real_webp_bytes() -> None:
             "plan_applied": False,
             "crop_rect_norm": None,
             "webp_quality": 90,
-            "webp_method": 6,
+            "webp_method": pipeline.OUTPUT_WEBP_METHOD,
         }
     )
 
@@ -259,6 +259,38 @@ def test_no_crop_branch_still_outputs_real_webp_bytes() -> None:
     with Image.open(io.BytesIO(result["payload"])) as output:
         assert output.format == "WEBP"
         assert output.size == (40, 20)
+
+
+def test_output_webp_method_defaults_to_fastest_mode() -> None:
+    assert pipeline.OUTPUT_WEBP_METHOD == 0
+
+
+def test_crop_worker_uses_global_webp_method_without_task_override(
+    monkeypatch,
+) -> None:
+    source = io.BytesIO()
+    Image.new("RGB", (32, 24), "red").save(source, format="JPEG")
+    payload = source.getvalue()
+    observed_methods = []
+    real_save = Image.Image.save
+
+    def tracking_save(image, fp, format=None, **params):
+        if format == "WEBP":
+            observed_methods.append(params.get("method"))
+        return real_save(image, fp, format=format, **params)
+
+    monkeypatch.setattr(Image.Image, "save", tracking_save)
+
+    result = crop_encode_worker(
+        {
+            "image_bytes": payload,
+            "plan_applied": False,
+            "crop_rect_norm": None,
+        }
+    )
+
+    assert result["ok"] is True
+    assert observed_methods == [0]
 
 
 def test_no_crop_webp_fast_path_preserves_original_bytes() -> None:
@@ -272,7 +304,7 @@ def test_no_crop_webp_fast_path_preserves_original_bytes() -> None:
             "plan_applied": False,
             "crop_rect_norm": None,
             "webp_quality": 90,
-            "webp_method": 6,
+            "webp_method": pipeline.OUTPUT_WEBP_METHOD,
         }
     )
 
