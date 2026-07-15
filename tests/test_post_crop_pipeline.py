@@ -1,25 +1,36 @@
 import csv
 import io
 import json
+import logging
 import sys
 from concurrent.futures import Future
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
 from PIL import Image
 
+import post_crop_pipeline as pipeline
 from post_crop_pipeline import (
     R2UploadClient,
+    DetectionRow,
+    JsonlAppendLogger,
     allocate_per_post_inflight,
+    cap_post_workers_for_global_limits,
     build_r2_key,
+    build_run_fingerprint,
     build_destination_id,
+    cancel_and_drain_future_maps,
     crop_encode_worker,
     load_detection_samples,
     load_download_counts,
     load_uploaded_state,
     make_state_token,
+    missing_required_sample_indices,
     iter_bounded_futures,
     parse_args,
+    parse_bboxes,
+    parse_bool,
     read_oriented_image_size,
     validate_destination_confirmation,
     validate_endpoint_confirmation,
@@ -34,10 +45,36 @@ def _write_jsonl(path, records) -> None:
     )
 
 
+def test_jsonl_logger_reuses_one_file_handle(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "events.jsonl"
+    real_open = open
+    target_open_count = 0
+
+    def tracking_open(file, *args, **kwargs):
+        nonlocal target_open_count
+        if str(file) == str(path):
+            target_open_count += 1
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", tracking_open)
+    logger = JsonlAppendLogger(str(path))
+    logger.append({"value": 1})
+    logger.append({"value": 2})
+    logger.close()
+
+    assert target_open_count == 1
+    assert [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] == [
+        {"value": 1},
+        {"value": 2},
+    ]
+
+
 def test_uploaded_state_is_scoped_to_endpoint_bucket_and_full_key(tmp_path) -> None:
     state_file = tmp_path / "state.jsonl"
     destination_a = build_destination_id("https://account-a.r2.example", "bucket-a")
     destination_b = build_destination_id("https://account-a.r2.example", "bucket-b")
+    run_a = "run-a"
+    run_b = "run-b"
     key = "cut/123/0.webp"
     _write_jsonl(
         state_file,
@@ -47,28 +84,67 @@ def test_uploaded_state_is_scoped_to_endpoint_bucket_and_full_key(tmp_path) -> N
                 "image_index": 0,
                 "upload_key": key,
                 "destination_id": destination_a,
+                "run_fingerprint": run_a,
             }
         ],
     )
 
-    state_a = load_uploaded_state(str(state_file), destination_a)
-    state_b = load_uploaded_state(str(state_file), destination_b)
+    state_a = load_uploaded_state(str(state_file), destination_a, run_a)
+    state_b = load_uploaded_state(str(state_file), destination_b, run_a)
+    state_other_run = load_uploaded_state(str(state_file), destination_a, run_b)
 
-    assert make_state_token(destination_a, key) in state_a
-    assert make_state_token(destination_b, key) not in state_b
-    assert make_state_token(destination_a, "other/123/0.webp") not in state_a
+    assert make_state_token(destination_a, run_a, key) in state_a
+    assert make_state_token(destination_b, run_a, key) not in state_b
+    assert make_state_token(destination_a, run_b, key) not in state_other_run
+    assert make_state_token(destination_a, run_a, "other/123/0.webp") not in state_a
 
 
 def test_state_token_is_compact_for_multi_million_item_sets() -> None:
     destination_a = build_destination_id("https://account-a.r2.example", "bucket-a")
     destination_b = build_destination_id("https://account-a.r2.example", "bucket-b")
 
-    token_a = make_state_token(destination_a, "cut/123/0.webp")
-    token_b = make_state_token(destination_b, "cut/123/0.webp")
+    token_a = make_state_token(destination_a, "run-a", "cut/123/0.webp")
+    token_b = make_state_token(destination_b, "run-a", "cut/123/0.webp")
+    token_other_run = make_state_token(destination_a, "run-b", "cut/123/0.webp")
 
     assert isinstance(token_a, bytes)
     assert len(token_a) == 16
     assert token_a != token_b
+    assert token_a != token_other_run
+
+
+def test_run_fingerprint_changes_with_batch_inputs(tmp_path) -> None:
+    csv_path = tmp_path / "detections.csv"
+    parquet_path = tmp_path / "metadata.parquet"
+    csv_path.write_text("a", encoding="utf-8")
+    parquet_path.write_bytes(b"b")
+
+    first = build_run_fingerprint(
+        "batch-a",
+        str(csv_path),
+        str(parquet_path),
+        "https://example.test/{post_id}/{image_index}.webp",
+        "cut_700w",
+    )
+    different_run = build_run_fingerprint(
+        "batch-b",
+        str(csv_path),
+        str(parquet_path),
+        "https://example.test/{post_id}/{image_index}.webp",
+        "cut_700w",
+    )
+    csv_path.write_text("changed-size", encoding="utf-8")
+    different_input = build_run_fingerprint(
+        "batch-a",
+        str(csv_path),
+        str(parquet_path),
+        "https://example.test/{post_id}/{image_index}.webp",
+        "cut_700w",
+    )
+
+    assert len(first) == 64
+    assert first != different_run
+    assert first != different_input
 
 
 def test_legacy_state_without_destination_is_not_reused(tmp_path, caplog) -> None:
@@ -85,7 +161,7 @@ def test_legacy_state_without_destination_is_not_reused(tmp_path, caplog) -> Non
         ],
     )
 
-    state = load_uploaded_state(str(state_file), destination)
+    state = load_uploaded_state(str(state_file), destination, "run-a")
 
     assert state == set()
     assert "旧版" in caplog.text
@@ -113,12 +189,13 @@ def test_legacy_state_can_be_explicitly_adopted_for_confirmed_target(tmp_path) -
     state = load_uploaded_state(
         str(state_file),
         destination,
+        "run-a",
         adopt_legacy=True,
         expected_prefix="cut",
     )
 
-    assert make_state_token(destination, "cut/123/0.webp") in state
-    assert make_state_token(destination, "other/456/0.webp") not in state
+    assert make_state_token(destination, "run-a", "cut/123/0.webp") in state
+    assert make_state_token(destination, "run-a", "other/456/0.webp") not in state
 
 
 def test_r2_key_contract_is_exact() -> None:
@@ -270,6 +347,49 @@ def test_conflicting_duplicate_detection_rows_fail_closed(tmp_path) -> None:
         load_detection_samples(str(path))
 
 
+@pytest.mark.parametrize("value", ["tru", "", None, "unknown"])
+def test_unknown_watermark_boolean_fails_closed(value) -> None:
+    with pytest.raises(ValueError, match="布尔"):
+        parse_bool(value)
+
+
+@pytest.mark.parametrize("value", ["not-json", "[[NaN, 0, 1, 1]]", "[1, 2]"])
+def test_malformed_or_nonfinite_bboxes_fail_closed(value) -> None:
+    with pytest.raises(ValueError, match="bbox"):
+        parse_bboxes(value)
+
+
+def test_watermark_true_without_bbox_is_quarantined_per_post(tmp_path) -> None:
+    path = tmp_path / "detections.csv"
+    _write_detection_csv(
+        path,
+        [{"custom_id": "123_0", "has_watermark": "true", "bboxes": "[]"}],
+    )
+
+    loaded = load_detection_samples(str(path))
+
+    row = loaded["123"][0]
+    assert row.valid is False
+    assert row.has_watermark is False
+    assert row.bboxes == []
+    assert "有水印但无有效 bbox" in (row.error or "")
+
+
+def test_blank_detection_result_is_quarantined_not_treated_as_no_watermark(
+    tmp_path,
+) -> None:
+    path = tmp_path / "detections.csv"
+    _write_detection_csv(
+        path,
+        [{"custom_id": "123_1", "has_watermark": "", "bboxes": ""}],
+    )
+
+    row = load_detection_samples(str(path))["123"][1]
+
+    assert row.valid is False
+    assert "布尔值" in (row.error or "")
+
+
 def test_identical_duplicate_download_counts_are_deduplicated(tmp_path) -> None:
     frame = pd.DataFrame({"post_id": ["123", "123"], "downloaded_count": [2, 2]})
     path = tmp_path / "metadata.parquet"
@@ -319,6 +439,7 @@ def _set_required_cli_env(monkeypatch) -> None:
         "POST_CROP_METADATA_PARQUET": "metadata.parquet",
         "POST_CROP_DOWNLOAD_URL_TEMPLATE": "https://example.test/{post_id}/{image_index}.webp",
         "POST_CROP_UPLOAD_KEY_PREFIX": "cut",
+        "POST_CROP_RUN_ID": "test-run",
         "R2_ACCOUNT_ID": "account",
         "R2_ACCESS_KEY_ID": "access",
         "R2_SECRET_ACCESS_KEY": "secret",
@@ -359,6 +480,7 @@ def test_non_dry_run_cli_accepts_exact_destination_confirmation(monkeypatch) -> 
     assert args.expected_r2_endpoint == "https://account.r2.cloudflarestorage.com"
     assert args.r2_prefix == "cut"
     assert args.policy_preset == "cut_700w"
+    assert args.run_id == "test-run"
 
 
 def test_force_and_legacy_state_adoption_are_mutually_exclusive(monkeypatch) -> None:
@@ -419,6 +541,12 @@ def test_global_inflight_limit_is_not_multiplied_by_post_workers() -> None:
     assert allocate_per_post_inflight(global_limit=4, post_workers=12) == 1
 
 
+def test_post_workers_are_capped_by_smallest_global_stage_limit() -> None:
+    assert cap_post_workers_for_global_limits(12, 4096, 672, 4096) == 12
+    assert cap_post_workers_for_global_limits(12, 4, 2, 8) == 2
+    assert cap_post_workers_for_global_limits(12, 0, 0, 0) == 1
+
+
 def test_post_future_submission_is_bounded(monkeypatch) -> None:
     max_pending_seen = 0
 
@@ -451,3 +579,296 @@ def test_post_future_submission_is_bounded(monkeypatch) -> None:
 
     assert sorted(results) == [value * 2 for value in range(20)]
     assert max_pending_seen == 3
+
+
+def test_cancel_and_drain_future_maps_clears_all_orphan_tasks(monkeypatch) -> None:
+    futures = [Future(), Future(), Future()]
+    first_map = {futures[0]: 0, futures[1]: 1}
+    second_map = {futures[2]: {"image_index": 2}}
+    waited = []
+
+    def fake_wait(items, **_kwargs):
+        waited.extend(items)
+        return set(items), set()
+
+    monkeypatch.setattr(pipeline, "wait", fake_wait)
+
+    cancel_and_drain_future_maps(first_map, second_map)
+
+    assert set(waited) == set(futures)
+    assert all(future.cancelled() for future in futures)
+    assert first_map == {}
+    assert second_map == {}
+
+
+def test_main_exits_with_pipeline_status(monkeypatch) -> None:
+    monkeypatch.setattr(pipeline, "parse_args", lambda: object())
+    monkeypatch.setattr(pipeline, "process_posts", lambda _: 2)
+
+    with pytest.raises(SystemExit) as exc_info:
+        pipeline.main()
+
+    assert exc_info.value.code == 2
+
+
+def test_detection_preflight_failure_returns_nonzero(monkeypatch) -> None:
+    monkeypatch.setattr(
+        pipeline,
+        "load_detection_samples",
+        lambda *_: (_ for _ in ()).throw(ValueError("broken csv")),
+    )
+    args = SimpleNamespace(
+        verbose=False,
+        _loaded_env_path="",
+        dry_run=True,
+        force=False,
+        max_posts=0,
+        post_id=[],
+        csv_path="detections.csv",
+        metadata_parquet="metadata.parquet",
+        base_url_template="https://example.test/{post_id}/{image_index}.webp",
+        download_retries=0,
+        upload_retries=0,
+    )
+
+    assert pipeline.process_posts(args) == 1
+
+
+def test_missing_required_sample_is_detected_before_policy_inference() -> None:
+    assert missing_required_sample_indices([0, 1], {0: b"sample-0"}) == [1]
+    assert missing_required_sample_indices([0], {0: b"sample-0"}) == []
+
+
+def test_required_sample_failure_aborts_post_without_upload_or_state(
+    tmp_path, monkeypatch, caplog
+) -> None:
+    caplog.set_level(logging.INFO)
+    csv_path = tmp_path / "detections.csv"
+    metadata_path = tmp_path / "metadata.parquet"
+    csv_path.write_text("fixture", encoding="utf-8")
+    metadata_path.write_bytes(b"fixture")
+
+    sample_bbox = pipeline.BBoxNorm(0.90, 0.20, 0.98, 0.80)
+    detections = {
+        "123": {
+            0: DetectionRow("123", 0, True, [sample_bbox]),
+            1: DetectionRow("123", 1, True, [sample_bbox]),
+        }
+    }
+    monkeypatch.setattr(pipeline, "load_detection_samples", lambda *_: detections)
+    monkeypatch.setattr(pipeline, "load_download_counts", lambda *_: {"123": 3})
+    monkeypatch.setattr(pipeline, "preflight_exception_cleanup", lambda: None)
+
+    image_buffer = io.BytesIO()
+    Image.new("RGB", (32, 32), "red").save(image_buffer, format="WEBP")
+    valid_payload = image_buffer.getvalue()
+
+    class FakeDownloadClient:
+        def __init__(self, **_):
+            pass
+
+        def download(self, url):
+            if url.endswith("/1.webp"):
+                return None, "simulated sample failure"
+            return valid_payload, None
+
+        def close(self):
+            pass
+
+    class FakeUploader:
+        upload_calls = []
+
+        def __init__(self, dry_run, r2_prefix, **_):
+            self.dry_run = dry_run
+            self.r2_prefix = r2_prefix
+            self.endpoint = "https://account.r2.example"
+            self.bucket = "target"
+            self.destination_id = "destination"
+
+        def make_key(self, post_id, image_index):
+            return build_r2_key(self.r2_prefix, post_id, image_index)
+
+        def upload(self, *args, **kwargs):
+            self.upload_calls.append((args, kwargs))
+            return True, self.make_key(args[0], args[1]), None
+
+    logger_records = {}
+
+    class FakeLogger:
+        def __init__(self, file_path, **_kwargs):
+            self.records = logger_records.setdefault(file_path, [])
+
+        def append(self, record):
+            self.records.append(record)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(pipeline, "DownloadClient", FakeDownloadClient)
+    monkeypatch.setattr(pipeline, "R2UploadClient", FakeUploader)
+    monkeypatch.setattr(pipeline, "JsonlAppendLogger", FakeLogger)
+
+    args = SimpleNamespace(
+        verbose=False,
+        _loaded_env_path="",
+        dry_run=False,
+        force=False,
+        max_posts=0,
+        post_id=[],
+        csv_path=str(csv_path),
+        metadata_parquet=str(metadata_path),
+        base_url_template="https://example.test/{post_id}/{image_index}.webp",
+        policy_preset="cut_700w",
+        run_id="test-run",
+        download_retries=0,
+        upload_retries=0,
+        success_log="success",
+        failed_log="failed",
+        crop_log="crop",
+        state_file=str(tmp_path / "state.jsonl"),
+        r2_prefix="cut",
+        r2_max_pool_connections=1,
+        upload_retry_base=0.0,
+        adopt_legacy_state=False,
+        download_workers=2,
+        process_workers=1,
+        upload_workers=1,
+        post_workers=1,
+        post_max_inflight=1,
+        download_max_inflight=2,
+        process_max_inflight=1,
+        upload_max_inflight=1,
+        http_pool_connections=2,
+        download_connect_timeout=1.0,
+        download_read_timeout=1.0,
+        download_retry_base=0.0,
+        http_adapter_retries=0,
+    )
+
+    result = pipeline.process_posts(args)
+
+    assert result == 2
+    assert FakeUploader.upload_calls == []
+    assert logger_records.get("success", []) == []
+    assert logger_records.get(str(tmp_path / "state.jsonl"), []) == []
+    assert any(record["stage"] == "sample_policy" for record in logger_records["failed"])
+    assert "失败=3" in caplog.text
+
+
+def test_invalid_detection_row_aborts_post_before_download_or_upload(
+    tmp_path, monkeypatch, caplog
+) -> None:
+    caplog.set_level(logging.INFO)
+    csv_path = tmp_path / "detections.csv"
+    metadata_path = tmp_path / "metadata.parquet"
+    csv_path.write_text("fixture", encoding="utf-8")
+    metadata_path.write_bytes(b"fixture")
+
+    detections = {
+        "123": {
+            1: DetectionRow(
+                "123",
+                1,
+                False,
+                [],
+                valid=False,
+                error="无法解析布尔值: ''",
+            )
+        }
+    }
+    monkeypatch.setattr(pipeline, "load_detection_samples", lambda *_: detections)
+    monkeypatch.setattr(pipeline, "load_download_counts", lambda *_: {"123": 3})
+    monkeypatch.setattr(pipeline, "preflight_exception_cleanup", lambda: None)
+
+    class FakeDownloadClient:
+        calls = 0
+
+        def __init__(self, **_kwargs):
+            pass
+
+        def download(self, _url):
+            FakeDownloadClient.calls += 1
+            raise AssertionError("隔离 post 不应下载")
+
+        def close(self):
+            pass
+
+    class FakeUploader:
+        upload_calls = []
+
+        def __init__(self, dry_run, r2_prefix, **_kwargs):
+            self.dry_run = dry_run
+            self.r2_prefix = r2_prefix
+            self.endpoint = "https://account.r2.example"
+            self.bucket = "target"
+            self.destination_id = "destination"
+
+        def make_key(self, post_id, image_index):
+            return build_r2_key(self.r2_prefix, post_id, image_index)
+
+        def upload(self, *args, **kwargs):
+            self.upload_calls.append((args, kwargs))
+            return True, self.make_key(args[0], args[1]), None
+
+    logger_records = {}
+
+    class FakeLogger:
+        def __init__(self, file_path, **_kwargs):
+            self.records = logger_records.setdefault(file_path, [])
+
+        def append(self, record):
+            self.records.append(record)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(pipeline, "DownloadClient", FakeDownloadClient)
+    monkeypatch.setattr(pipeline, "R2UploadClient", FakeUploader)
+    monkeypatch.setattr(pipeline, "JsonlAppendLogger", FakeLogger)
+
+    args = SimpleNamespace(
+        verbose=False,
+        _loaded_env_path="",
+        dry_run=False,
+        force=False,
+        max_posts=0,
+        post_id=[],
+        csv_path=str(csv_path),
+        metadata_parquet=str(metadata_path),
+        base_url_template="https://example.test/{post_id}/{image_index}.webp",
+        policy_preset="cut_700w",
+        run_id="test-run",
+        download_retries=0,
+        upload_retries=0,
+        success_log="success",
+        failed_log="failed",
+        crop_log="crop",
+        state_file=str(tmp_path / "state.jsonl"),
+        r2_prefix="cut",
+        r2_max_pool_connections=1,
+        upload_retry_base=0.0,
+        adopt_legacy_state=False,
+        download_workers=1,
+        process_workers=1,
+        upload_workers=1,
+        post_workers=1,
+        post_max_inflight=1,
+        download_max_inflight=1,
+        process_max_inflight=1,
+        upload_max_inflight=1,
+        http_pool_connections=1,
+        download_connect_timeout=1.0,
+        download_read_timeout=1.0,
+        download_retry_base=0.0,
+        http_adapter_retries=0,
+    )
+
+    result = pipeline.process_posts(args)
+
+    assert result == 2
+    assert FakeDownloadClient.calls == 0
+    assert FakeUploader.upload_calls == []
+    assert logger_records.get("success", []) == []
+    assert logger_records.get(str(tmp_path / "state.jsonl"), []) == []
+    assert any(record["stage"] == "detection" for record in logger_records["failed"])
+    assert "失败=3" in caplog.text

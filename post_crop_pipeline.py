@@ -9,6 +9,7 @@ import hashlib
 import io
 import json
 import logging
+import math
 import multiprocessing
 import os
 import random
@@ -54,6 +55,7 @@ except ModuleNotFoundError:
 
 
 TRUE_VALUES = {"1", "t", "true", "y", "yes"}
+FALSE_VALUES = {"0", "f", "false", "n", "no"}
 ENV_PATH_CANDIDATES = (
     Path(__file__).resolve().parent / ".env",
     Path(__file__).resolve().parent.parent / "env" / ".env",
@@ -67,6 +69,9 @@ REQUIRED_R2_ENV_KEYS = (
 )
 R2_KEY_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._=-]*$")
 CUT_700W_POLICY_PRESET = "cut_700w"
+RUN_FINGERPRINT_VERSION = "post_crop_run_v1"
+OUTPUT_WEBP_QUALITY = 90
+OUTPUT_WEBP_METHOD = 6
 
 
 def load_env_file() -> Optional[Path]:
@@ -120,23 +125,42 @@ class DetectionRow:
     image_index: int
     has_watermark: bool
     bboxes: List[BBoxNorm]
+    valid: bool = True
+    error: Optional[str] = None
 
 
 class JsonlAppendLogger:
-    """线程安全 JSONL 追加日志器。"""
+    """线程安全的惰性持久 JSONL writer。"""
 
-    def __init__(self, file_path: str):
+    def __init__(self, file_path: str, flush_every: int = 1):
         self.file_path = Path(file_path)
         self._lock = threading.Lock()
+        self._flush_every = max(1, int(flush_every))
+        self._pending_flush = 0
+        self._fp: Optional[Any] = None
         if self.file_path.parent and not self.file_path.parent.exists():
             self.file_path.parent.mkdir(parents=True, exist_ok=True)
 
     def append(self, record: Dict[str, Any]) -> None:
-        """追加一条 JSON 记录并立即落盘。"""
+        """追加记录；按 flush_every 刷盘，避免逐条重复打开文件。"""
         with self._lock:
-            with open(self.file_path, "a", encoding="utf-8") as fp:
-                fp.write(json.dumps(record, ensure_ascii=False) + "\n")
-                fp.flush()
+            if self._fp is None:
+                self._fp = open(self.file_path, "a", encoding="utf-8")
+            self._fp.write(json.dumps(record, ensure_ascii=False) + "\n")
+            self._pending_flush += 1
+            if self._pending_flush >= self._flush_every:
+                self._fp.flush()
+                self._pending_flush = 0
+
+    def close(self) -> None:
+        """刷新并关闭 writer；未写入时不创建空文件。"""
+        with self._lock:
+            if self._fp is None:
+                return
+            self._fp.flush()
+            self._fp.close()
+            self._fp = None
+            self._pending_flush = 0
 
 
 class ThreadSafeStats:
@@ -282,6 +306,11 @@ def parse_args() -> argparse.Namespace:
         choices=[CUT_700W_POLICY_PRESET],
         default=get_env_str("POST_CROP_POLICY_PRESET", CUT_700W_POLICY_PRESET),
         help="裁切策略预设；cut_700w 固定上9%%/下15%%/左10%%/右10%%",
+    )
+    parser.add_argument(
+        "--run-id",
+        default=get_env_str("POST_CROP_RUN_ID"),
+        help="当前输入批次的稳定标识；非 dry-run 必填并写入状态指纹",
     )
     parser.add_argument(
         "--post-id", action="append", default=[], help="仅处理指定 post_id，可重复传入"
@@ -432,7 +461,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--adopt-legacy-state",
         action="store_true",
-        help="显式把目标未知的旧状态绑定到已确认 bucket/prefix；仅在核验旧状态来源后使用",
+        help="显式采用缺少目标或 run 身份的旧状态；仅在核验同目标、同批次后使用",
     )
     parser.add_argument("--force", action="store_true", help="忽略历史状态，强制重传")
     parser.add_argument("--verbose", action="store_true", help="输出更详细日志")
@@ -458,6 +487,8 @@ def parse_args() -> argparse.Namespace:
         )
 
     if not args.dry_run:
+        if not args.run_id:
+            parser.error("缺少批次配置: POST_CROP_RUN_ID")
         missing_r2 = [key for key in REQUIRED_R2_ENV_KEYS if not get_env_str(key)]
         if missing_r2:
             parser.error("缺少 R2 环境变量: " + ", ".join(missing_r2))
@@ -496,11 +527,15 @@ def parse_args() -> argparse.Namespace:
 
 
 def parse_bool(value: object) -> bool:
-    """兼容解析布尔值。"""
+    """严格解析布尔值，未知文本不得静默降级为 False。"""
     if isinstance(value, bool):
         return value
     text = str(value).strip().lower()
-    return text in TRUE_VALUES
+    if text in TRUE_VALUES:
+        return True
+    if text in FALSE_VALUES:
+        return False
+    raise ValueError(f"无法解析布尔值: {value!r}")
 
 
 def parse_custom_id(custom_id: str) -> Optional[Tuple[str, int]]:
@@ -518,42 +553,47 @@ def parse_custom_id(custom_id: str) -> Optional[Tuple[str, int]]:
 
 
 def parse_bboxes(raw_value: object) -> List[BBoxNorm]:
-    """安全解析 bbox 列表，兼容 JSON 字符串与空值。"""
+    """严格解析 bbox 列表；只有显式空列表表示无框。"""
     if raw_value is None:
-        return []
+        raise ValueError("bbox 不能为空，若无框请显式传 []")
 
     if isinstance(raw_value, list):
         parsed = raw_value
     else:
         text = str(raw_value).strip()
-        if not text or text in {"[]", "None", "nan", "NaN"}:
-            return []
+        if not text:
+            raise ValueError("bbox 不能为空，若无框请显式传 []")
         try:
             parsed = json.loads(text)
         except json.JSONDecodeError:
             try:
                 parsed = ast.literal_eval(text)
-            except (ValueError, SyntaxError):
-                return []
+            except (ValueError, SyntaxError) as exc:
+                raise ValueError(f"bbox 不是合法列表: {raw_value!r}") from exc
+
+    if not isinstance(parsed, list):
+        raise ValueError(f"bbox 必须是列表: {raw_value!r}")
 
     bboxes: List[BBoxNorm] = []
     for item in parsed:
         if not isinstance(item, list) or len(item) < 4:
-            continue
+            raise ValueError(f"bbox 子项必须至少包含四个坐标: {item!r}")
         try:
             y1 = float(item[0])
             x1 = float(item[1])
             y2 = float(item[2])
             x2 = float(item[3])
-        except (TypeError, ValueError):
-            continue
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"bbox 坐标不是数值: {item!r}") from exc
+        if not all(math.isfinite(value) for value in (y1, x1, y2, x2)):
+            raise ValueError(f"bbox 坐标必须是有限数值: {item!r}")
 
         ymin = min(max(y1, 0.0), 1.0)
         xmin = min(max(x1, 0.0), 1.0)
         ymax = min(max(y2, 0.0), 1.0)
         xmax = min(max(x2, 0.0), 1.0)
         if ymax <= ymin or xmax <= xmin:
-            continue
+            raise ValueError(f"bbox 裁到 [0,1] 后面积无效: {item!r}")
         bboxes.append(BBoxNorm(ymin=ymin, xmin=xmin, ymax=ymax, xmax=xmax, score=1.0))
 
     return bboxes
@@ -575,6 +615,7 @@ def load_detection_samples(
     """加载检测 CSV，仅保留 0/1 号样本图的检测信息。"""
     result: Dict[str, Dict[int, DetectionRow]] = {}
     skipped_invalid_custom_id = 0
+    quarantined_invalid_detection = 0
     with open(csv_path, "r", encoding="utf-8", newline="") as fp:
         reader = csv.DictReader(fp)
         for row in reader:
@@ -589,15 +630,30 @@ def load_detection_samples(
             if post_filter and post_id not in post_filter:
                 continue
 
-            has_watermark = parse_bool(row.get("has_watermark"))
-            bboxes = parse_bboxes(row.get("bboxes"))
             post_rows = result.setdefault(post_id, {})
-            detection_row = DetectionRow(
-                post_id=post_id,
-                image_index=image_index,
-                has_watermark=has_watermark,
-                bboxes=bboxes,
-            )
+            try:
+                has_watermark = parse_bool(row.get("has_watermark"))
+                bboxes = parse_bboxes(row.get("bboxes"))
+                if has_watermark and not bboxes:
+                    raise ValueError("标记有水印但无有效 bbox")
+                if not has_watermark and bboxes:
+                    raise ValueError("标记无水印但包含 bbox")
+                detection_row = DetectionRow(
+                    post_id=post_id,
+                    image_index=image_index,
+                    has_watermark=has_watermark,
+                    bboxes=bboxes,
+                )
+            except ValueError as exc:
+                quarantined_invalid_detection += 1
+                detection_row = DetectionRow(
+                    post_id=post_id,
+                    image_index=image_index,
+                    has_watermark=False,
+                    bboxes=[],
+                    valid=False,
+                    error=str(exc)[:500],
+                )
             existing = post_rows.get(image_index)
             if existing is not None and existing != detection_row:
                 raise ValueError(
@@ -608,6 +664,11 @@ def load_detection_samples(
     if skipped_invalid_custom_id > 0:
         logging.warning(
             "检测 CSV 中有 %d 行 custom_id 非法，已跳过", skipped_invalid_custom_id
+        )
+    if quarantined_invalid_detection > 0:
+        logging.warning(
+            "检测 CSV 中有 %d 行检测结果无效，已保留并在 post 级隔离",
+            quarantined_invalid_detection,
         )
     return result
 
@@ -739,6 +800,55 @@ def build_destination_id(endpoint: str, bucket: str) -> str:
     return "r2:" + hashlib.sha256(raw).hexdigest()
 
 
+def build_run_fingerprint(
+    run_id: str,
+    csv_path: str,
+    metadata_parquet: str,
+    base_url_template: str,
+    policy_preset: str,
+) -> str:
+    """绑定批次输入与输出策略，防止同目标跨批次误用成功状态。"""
+
+    def file_identity(file_path: str) -> Dict[str, Any]:
+        path = Path(file_path).resolve()
+        stat = path.stat()
+        return {
+            "path": str(path),
+            "size": stat.st_size,
+            "mtime_ns": stat.st_mtime_ns,
+        }
+
+    normalized_run_id = run_id.strip()
+    if not normalized_run_id:
+        raise ValueError("run_id 不能为空")
+
+    cfg = CropConfig()
+    payload = {
+        "version": RUN_FINGERPRINT_VERSION,
+        "run_id": normalized_run_id,
+        "detection_csv": file_identity(csv_path),
+        "metadata_parquet": file_identity(metadata_parquet),
+        "base_url_template": base_url_template,
+        "policy_preset": policy_preset,
+        "crop_caps": {
+            "top": cfg.max_cut_top_ratio,
+            "bottom": cfg.max_cut_bottom_ratio,
+            "left": cfg.max_cut_left_ratio,
+            "right": cfg.max_cut_right_ratio,
+        },
+        "output": {
+            "format": "WEBP",
+            "quality": OUTPUT_WEBP_QUALITY,
+            "method": OUTPUT_WEBP_METHOD,
+            "key_schema": "{prefix}/{post_id}/{image_index}.webp",
+        },
+    }
+    encoded = json.dumps(
+        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def validate_r2_prefix(prefix: str) -> str:
     """校验 R2 前缀，避免静默归一化导致写入意外路径。"""
     if not isinstance(prefix, str) or not prefix:
@@ -818,15 +928,18 @@ def validate_endpoint_confirmation(
         )
 
 
-def make_state_token(destination_id: str, upload_key: str) -> bytes:
-    """构建绑定目标和 key 的紧凑状态摘要，控制千万级集合内存。"""
-    raw = f"{destination_id}\n{upload_key}".encode("utf-8")
+def make_state_token(
+    destination_id: str, run_fingerprint: str, upload_key: str
+) -> bytes:
+    """构建绑定目标、批次和 key 的紧凑状态摘要。"""
+    raw = f"{destination_id}\n{run_fingerprint}\n{upload_key}".encode("utf-8")
     return hashlib.blake2b(raw, digest_size=16).digest()
 
 
 def load_uploaded_state(
     state_file: str,
     destination_id: str,
+    run_fingerprint: str,
     adopt_legacy: bool = False,
     expected_prefix: Optional[str] = None,
 ) -> Set[bytes]:
@@ -849,10 +962,19 @@ def load_uploaded_state(
                 continue
 
             record_destination = str(record.get("destination_id", "")).strip()
+            record_run_fingerprint = str(
+                record.get("run_fingerprint", "")
+            ).strip()
             upload_key = str(record.get("upload_key", "")).strip()
-            if not record_destination:
+            if not record_destination or not record_run_fingerprint:
                 legacy_count += 1
-                if adopt_legacy and expected_prefix:
+                can_adopt_scope = (
+                    not record_destination or record_destination == destination_id
+                ) and (
+                    not record_run_fingerprint
+                    or record_run_fingerprint == run_fingerprint
+                )
+                if adopt_legacy and expected_prefix and can_adopt_scope:
                     post_id = str(record.get("post_id", "")).strip()
                     try:
                         image_index = int(record.get("image_index"))
@@ -862,12 +984,24 @@ def load_uploaded_state(
                     except (TypeError, ValueError):
                         continue
                     if upload_key == expected_key:
-                        uploaded.add(make_state_token(destination_id, upload_key))
+                        uploaded.add(
+                            make_state_token(
+                                destination_id, run_fingerprint, upload_key
+                            )
+                        )
                         adopted_legacy_count += 1
                 continue
-            if record_destination != destination_id or not upload_key:
+            if (
+                record_destination != destination_id
+                or record_run_fingerprint != run_fingerprint
+                or not upload_key
+            ):
                 continue
-            uploaded.add(make_state_token(record_destination, upload_key))
+            uploaded.add(
+                make_state_token(
+                    record_destination, record_run_fingerprint, upload_key
+                )
+            )
     if adopted_legacy_count:
         logging.warning(
             "已显式采用 %d/%d 条旧版状态并绑定到当前确认目标",
@@ -876,7 +1010,7 @@ def load_uploaded_state(
         )
     elif legacy_count:
         logging.warning(
-            "状态文件中有 %d 条旧版记录缺少 R2 目标身份，已安全忽略",
+            "状态文件中有 %d 条旧版记录缺少 R2 目标或批次身份，已安全忽略",
             legacy_count,
         )
     return uploaded
@@ -899,7 +1033,7 @@ class R2UploadClient:
         self.endpoint = ""
         self.bucket = ""
         self.destination_id = ""
-        self._uploader = None
+        self._uploader: Optional[Dict[str, Any]] = None
         self._init_uploader()
 
     def _init_uploader(self) -> None:
@@ -999,6 +1133,14 @@ def read_oriented_image_size(image_bytes: bytes) -> Tuple[int, int]:
         return oriented.size
 
 
+def missing_required_sample_indices(
+    required_indices: Iterable[int], image_bytes_map: Dict[int, bytes]
+) -> List[int]:
+    """返回下载且解码后仍不可用的必需策略样本序号。"""
+    available = set(image_bytes_map)
+    return sorted(set(required_indices) - available)
+
+
 def build_sample_detections(
     post_id: str,
     detection_rows: Dict[int, DetectionRow],
@@ -1043,12 +1185,12 @@ def crop_encode_worker(task: Dict[str, Any]) -> Dict[str, Any]:
     webp_method = int(task.get("webp_method", 6))
 
     try:
-        with Image.open(io.BytesIO(image_bytes)) as image:
+        with Image.open(io.BytesIO(image_bytes)) as source_image:
             applied = bool(should_apply and rect_norm)
-            exif_orientation = image.getexif().get(274, 1)
+            exif_orientation = source_image.getexif().get(274, 1)
             if (
                 not applied
-                and image.format == "WEBP"
+                and source_image.format == "WEBP"
                 and exif_orientation in (None, 1)
             ):
                 return {
@@ -1058,16 +1200,16 @@ def crop_encode_worker(task: Dict[str, Any]) -> Dict[str, Any]:
                     "error": None,
                 }
 
-            image = ImageOps.exif_transpose(image)
-            output_image = image
-            if applied:
-                width, height = image.size
+            oriented_image = ImageOps.exif_transpose(source_image)
+            output_image: Image.Image = oriented_image
+            if should_apply and rect_norm:
+                width, height = oriented_image.size
                 top, left, bottom, right = rect_norm
                 x0 = max(0, min(width - 1, int(round(float(left) * width))))
                 y0 = max(0, min(height - 1, int(round(float(top) * height))))
                 x1 = max(x0 + 1, min(width, int(round(float(right) * width))))
                 y1 = max(y0 + 1, min(height, int(round(float(bottom) * height))))
-                output_image = image.crop((x0, y0, x1, y1))
+                output_image = oriented_image.crop((x0, y0, x1, y1))
             if output_image.mode != "RGB":
                 output_image = output_image.convert("RGB")
             out_buffer = io.BytesIO()
@@ -1089,6 +1231,15 @@ def allocate_per_post_inflight(global_limit: int, post_workers: int) -> int:
     safe_global_limit = max(1, int(global_limit))
     safe_post_workers = max(1, int(post_workers))
     return max(1, safe_global_limit // safe_post_workers)
+
+
+def cap_post_workers_for_global_limits(
+    requested_post_workers: int, *global_limits: int
+) -> int:
+    """用最小阶段全局上限约束 post 并发，确保局部窗口总和不超限。"""
+    safe_requested = max(1, int(requested_post_workers))
+    safe_limits = [max(1, int(limit)) for limit in global_limits]
+    return min([safe_requested, *safe_limits])
 
 
 def iter_bounded_futures(
@@ -1121,8 +1272,23 @@ def iter_bounded_futures(
             yield future
 
 
-def process_posts(args: argparse.Namespace) -> None:
-    """主处理流程。"""
+def cancel_and_drain_future_maps(
+    *future_maps: Dict[Future, Any],
+) -> None:
+    """取消未开始任务并等待已开始任务结束，防止共享执行器遗留 orphan Future。"""
+    futures: Set[Future] = set()
+    for future_map in future_maps:
+        futures.update(future_map)
+    for future in futures:
+        future.cancel()
+    if futures:
+        wait(list(futures))
+    for future_map in future_maps:
+        future_map.clear()
+
+
+def process_posts(args: argparse.Namespace) -> int:
+    """执行主处理流程，返回 0=成功、1=预检失败、2=存在图片失败。"""
     level = logging.DEBUG if args.verbose else logging.INFO
     logging.basicConfig(level=level, format="%(asctime)s %(levelname)s %(message)s")
 
@@ -1152,7 +1318,7 @@ def process_posts(args: argparse.Namespace) -> None:
         detections = load_detection_samples(args.csv_path, requested_posts)
     except Exception as exc:
         logging.error("读取检测 CSV 失败: %s", exc)
-        return
+        return 1
     detection_row_count = sum(len(rows) for rows in detections.values())
     logging.info(
         "检测加载完成: post=%d 样本行=%d",
@@ -1161,14 +1327,14 @@ def process_posts(args: argparse.Namespace) -> None:
     )
     if not detections:
         logging.warning("未读取到有效检测行，退出")
-        return
+        return 1
 
     logging.info("加载 metadata parquet: %s", args.metadata_parquet)
     try:
         download_counts = load_download_counts(args.metadata_parquet)
     except Exception as exc:
         logging.error("读取 metadata parquet 失败: %s", exc)
-        return
+        return 1
     logging.info("metadata 加载完成: post=%d", len(download_counts))
 
     candidate_posts = sorted(detections.keys())
@@ -1176,12 +1342,30 @@ def process_posts(args: argparse.Namespace) -> None:
         candidate_posts = candidate_posts[: args.max_posts]
     if not candidate_posts:
         logging.warning("没有可处理的 post")
-        return
+        return 1
 
-    success_logger = JsonlAppendLogger(args.success_log)
+    run_id = str(args.run_id or "dry-run").strip()
+    try:
+        run_fingerprint = build_run_fingerprint(
+            run_id,
+            args.csv_path,
+            args.metadata_parquet,
+            args.base_url_template,
+            args.policy_preset,
+        )
+    except (OSError, ValueError) as exc:
+        logging.error("构建批次指纹失败: %s", exc)
+        return 1
+    logging.info(
+        "批次身份: run_id=%s fingerprint=%s",
+        run_id,
+        run_fingerprint,
+    )
+
+    success_logger = JsonlAppendLogger(args.success_log, flush_every=100)
     failed_logger = JsonlAppendLogger(args.failed_log)
-    crop_logger = JsonlAppendLogger(args.crop_log)
-    state_logger = JsonlAppendLogger(args.state_file)
+    crop_logger = JsonlAppendLogger(args.crop_log, flush_every=100)
+    state_logger = JsonlAppendLogger(args.state_file, flush_every=100)
 
     uploader = R2UploadClient(
         dry_run=args.dry_run,
@@ -1201,7 +1385,7 @@ def process_posts(args: argparse.Namespace) -> None:
             uploader.make_key(post_id, 0)
     except ValueError as exc:
         logging.error("R2 key 预检失败，未启动任何下载或上传: %s", exc)
-        return
+        return 1
 
     uploaded_state: Set[bytes] = set()
     if args.force:
@@ -1212,6 +1396,7 @@ def process_posts(args: argparse.Namespace) -> None:
         uploaded_state = load_uploaded_state(
             args.state_file,
             uploader.destination_id,
+            run_fingerprint,
             adopt_legacy=bool(args.adopt_legacy_state),
             expected_prefix=uploader.r2_prefix,
         )
@@ -1220,11 +1405,17 @@ def process_posts(args: argparse.Namespace) -> None:
     download_workers = max(1, int(args.download_workers))
     process_workers = max(1, int(args.process_workers))
     upload_workers = max(1, int(args.upload_workers))
-    post_workers = max(1, int(args.post_workers))
+    requested_post_workers = max(1, int(args.post_workers))
     post_max_inflight = max(1, int(args.post_max_inflight))
     global_download_max_inflight = max(1, int(args.download_max_inflight))
     global_process_max_inflight = max(1, int(args.process_max_inflight))
     global_upload_max_inflight = max(1, int(args.upload_max_inflight))
+    post_workers = cap_post_workers_for_global_limits(
+        requested_post_workers,
+        global_download_max_inflight,
+        global_process_max_inflight,
+        global_upload_max_inflight,
+    )
     download_max_inflight = allocate_per_post_inflight(
         global_download_max_inflight, post_workers
     )
@@ -1236,8 +1427,9 @@ def process_posts(args: argparse.Namespace) -> None:
     )
 
     logging.info(
-        "并发: post_workers=%d post_inflight=%d download=%d process=%d upload=%d",
+        "并发: post_workers=%d(requested=%d) post_inflight=%d download=%d process=%d upload=%d",
         post_workers,
+        requested_post_workers,
         post_max_inflight,
         download_workers,
         process_workers,
@@ -1279,9 +1471,6 @@ def process_posts(args: argparse.Namespace) -> None:
     )
     state_lock = threading.Lock()
     stats = ThreadSafeStats()
-    download_submit_sem = threading.Semaphore(global_download_max_inflight)
-    process_submit_sem = threading.Semaphore(global_process_max_inflight)
-    upload_submit_sem = threading.Semaphore(global_upload_max_inflight)
     shutdown_event = threading.Event()
 
     logging.info("计划处理 post 数量: %d", len(candidate_posts))
@@ -1296,6 +1485,10 @@ def process_posts(args: argparse.Namespace) -> None:
         local_uploaded = 0
         local_failed = 0
         local_skipped = 0
+        pending_indices: List[int] = []
+        pending_downloads: Dict[Future, int] = {}
+        proc_futures: Dict[Future, Dict[str, Any]] = {}
+        upload_futures: Dict[Future, Dict[str, Any]] = {}
         stats.add(posts=1)
 
         try:
@@ -1320,11 +1513,55 @@ def process_posts(args: argparse.Namespace) -> None:
                 local_failed += 1
                 return
 
+            sample_rows = detections.get(post_id, {})
+            invalid_sample_rows = [
+                row for row in sample_rows.values() if not row.valid
+            ]
+            if invalid_sample_rows:
+                invalid_indices = sorted(row.image_index for row in invalid_sample_rows)
+                invalid_reasons = {
+                    str(row.image_index): row.error or "未知检测解析错误"
+                    for row in invalid_sample_rows
+                }
+                error_text = (
+                    "检测样本无效，post 本轮零上传: "
+                    f"invalid_indices={invalid_indices}, reasons={invalid_reasons}"
+                )
+                logging.error("post=%s %s", post_id, error_text)
+                local_failed = max(local_failed, image_count)
+                failed_logger.append(
+                    {
+                        "time": now_iso(),
+                        "post_id": post_id,
+                        "image_index": None,
+                        "image_id": None,
+                        "stage": "detection",
+                        "error": error_text,
+                    }
+                )
+                crop_logger.append(
+                    {
+                        "time": now_iso(),
+                        "post_id": post_id,
+                        "image_index": None,
+                        "image_id": None,
+                        "applied": False,
+                        "steps": [],
+                        "crop_rect_norm": None,
+                        "reason": error_text,
+                        "score": 0.0,
+                        "confidence": "low",
+                        "upload_key": None,
+                    }
+                )
+                return
+
             all_indices = list(range(image_count))
-            pending_indices: List[int] = []
             for idx in all_indices:
                 upload_key = uploader.make_key(post_id, idx)
-                token = make_state_token(uploader.destination_id, upload_key)
+                token = make_state_token(
+                    uploader.destination_id, run_fingerprint, upload_key
+                )
                 already_uploaded = False
                 if not args.force:
                     with state_lock:
@@ -1354,7 +1591,6 @@ def process_posts(args: argparse.Namespace) -> None:
                 logging.debug("post=%s 全部已上传，跳过", post_id)
                 return
 
-            sample_rows = detections.get(post_id, {})
             sample_required_indices: List[int] = []
             for idx in (0, 1):
                 row = sample_rows.get(idx)
@@ -1383,7 +1619,6 @@ def process_posts(args: argparse.Namespace) -> None:
 
             image_bytes_map: Dict[int, bytes] = {}
             image_meta_by_index: Dict[int, ImageMeta] = {}
-            pending_downloads: Dict[Future, int] = {}
             download_iter = iter(download_indices)
 
             while True:
@@ -1398,18 +1633,13 @@ def process_posts(args: argparse.Namespace) -> None:
                     url = build_url(args.base_url_template, post_id, idx)
                     if shutdown_event.is_set():
                         raise _ExecutorShuttingDown("下载执行器正在回收")
-                    download_submit_sem.acquire()
                     try:
                         future = download_executor_local.submit(
                             download_client.download, url
                         )
                     except RuntimeError as exc:
-                        download_submit_sem.release()
                         if _is_executor_shutdown_error(exc):
                             raise _ExecutorShuttingDown("下载执行器已关闭") from exc
-                        raise
-                    except Exception:
-                        download_submit_sem.release()
                         raise
                     pending_downloads[future] = idx
 
@@ -1421,7 +1651,6 @@ def process_posts(args: argparse.Namespace) -> None:
                 )
                 for future in done:
                     idx = pending_downloads.pop(future)
-                    download_submit_sem.release()
                     url = build_url(args.base_url_template, post_id, idx)
                     try:
                         payload, download_error = future.result()
@@ -1496,6 +1725,43 @@ def process_posts(args: argparse.Namespace) -> None:
                             image_id=f"{post_id}_{idx}", width=width, height=height
                         )
 
+            missing_samples = missing_required_sample_indices(
+                sample_required_indices, image_bytes_map
+            )
+            if missing_samples:
+                error_text = (
+                    "必需水印样本下载或解码失败，post 本轮零上传: "
+                    f"missing_indices={missing_samples}"
+                )
+                logging.error("post=%s %s", post_id, error_text)
+                local_failed = max(local_failed, len(pending_indices))
+                failed_logger.append(
+                    {
+                        "time": now_iso(),
+                        "post_id": post_id,
+                        "image_index": None,
+                        "image_id": None,
+                        "stage": "sample_policy",
+                        "error": error_text,
+                    }
+                )
+                crop_logger.append(
+                    {
+                        "time": now_iso(),
+                        "post_id": post_id,
+                        "image_index": None,
+                        "image_id": None,
+                        "applied": False,
+                        "steps": [],
+                        "crop_rect_norm": None,
+                        "reason": error_text,
+                        "score": 0.0,
+                        "confidence": "low",
+                        "upload_key": None,
+                    }
+                )
+                return
+
             image_meta_list = [
                 image_meta_by_index[idx]
                 for idx in pending_indices
@@ -1526,14 +1792,10 @@ def process_posts(args: argparse.Namespace) -> None:
             if process_executor is None:
                 return
 
-            proc_futures: Dict[Future, Dict[str, Any]] = {}
-            upload_futures: Dict[Future, Dict[str, Any]] = {}
-
             def drain_upload_futures(done_set: Set[Future]) -> None:
                 nonlocal local_uploaded, local_failed
                 for upload_future in done_set:
                     ctx = upload_futures.pop(upload_future)
-                    upload_submit_sem.release()
                     try:
                         success, upload_key, upload_error = upload_future.result()
                     except Exception as exc:
@@ -1574,6 +1836,8 @@ def process_posts(args: argparse.Namespace) -> None:
                                 "cropped": ctx["applied_actual"],
                                 "r2_bucket": uploader.bucket,
                                 "destination_id": uploader.destination_id,
+                                "run_id": run_id,
+                                "run_fingerprint": run_fingerprint,
                             }
                         )
                         state_logger.append(
@@ -1586,11 +1850,17 @@ def process_posts(args: argparse.Namespace) -> None:
                                 "r2_endpoint": uploader.endpoint,
                                 "r2_bucket": uploader.bucket,
                                 "destination_id": uploader.destination_id,
+                                "run_id": run_id,
+                                "run_fingerprint": run_fingerprint,
                             }
                         )
                         with state_lock:
                             uploaded_state.add(
-                                make_state_token(uploader.destination_id, upload_key)
+                                make_state_token(
+                                    uploader.destination_id,
+                                    run_fingerprint,
+                                    upload_key,
+                                )
                             )
                     else:
                         local_failed += 1
@@ -1610,7 +1880,6 @@ def process_posts(args: argparse.Namespace) -> None:
                 nonlocal local_failed
                 for proc_future in done_set:
                     ctx = proc_futures.pop(proc_future)
-                    process_submit_sem.release()
                     try:
                         proc_result = proc_future.result()
                     except Exception as exc:
@@ -1681,7 +1950,6 @@ def process_posts(args: argparse.Namespace) -> None:
                     }
                     if shutdown_event.is_set():
                         raise _ExecutorShuttingDown("上传执行器正在回收")
-                    upload_submit_sem.acquire()
                     try:
                         upload_future = upload_executor_local.submit(
                             uploader.upload,
@@ -1692,12 +1960,10 @@ def process_posts(args: argparse.Namespace) -> None:
                             "image/webp",
                         )
                     except RuntimeError as exc:
-                        upload_submit_sem.release()
                         if _is_executor_shutdown_error(exc):
                             raise _ExecutorShuttingDown("上传执行器已关闭") from exc
                         raise
                     except Exception as exc:
-                        upload_submit_sem.release()
                         local_failed += 1
                         failed_logger.append(
                             {
@@ -1749,8 +2015,8 @@ def process_posts(args: argparse.Namespace) -> None:
                     "image_bytes": payload,
                     "plan_applied": plan_applied,
                     "crop_rect_norm": rect_norm,
-                    "webp_quality": 90,
-                    "webp_method": 6,
+                    "webp_quality": OUTPUT_WEBP_QUALITY,
+                    "webp_method": OUTPUT_WEBP_METHOD,
                 }
                 proc_ctx = {
                     "post_id": post_id,
@@ -1772,16 +2038,13 @@ def process_posts(args: argparse.Namespace) -> None:
 
                 if shutdown_event.is_set():
                     raise _ExecutorShuttingDown("裁切执行器正在回收")
-                process_submit_sem.acquire()
                 try:
                     proc_future = process_executor.submit(crop_encode_worker, proc_task)
                 except RuntimeError as exc:
-                    process_submit_sem.release()
                     if _is_executor_shutdown_error(exc):
                         raise _ExecutorShuttingDown("裁切执行器已关闭") from exc
                     raise
                 except Exception as exc:
-                    process_submit_sem.release()
                     local_failed += 1
                     failed_logger.append(
                         {
@@ -1808,9 +2071,13 @@ def process_posts(args: argparse.Namespace) -> None:
                 )
                 drain_upload_futures(done_upload)
         except _ExecutorShuttingDown as exc:
+            local_failed = max(local_failed, len(pending_indices) or 1)
             logging.warning("post=%s 执行器回收中，提前结束: %s", post_id, exc)
         except Exception as exc:
-            local_failed += 1
+            local_failed = max(
+                local_failed,
+                max(1, len(pending_indices) - local_uploaded),
+            )
             logging.exception("post=%s 处理异常", post_id)
             failed_logger.append(
                 {
@@ -1823,6 +2090,11 @@ def process_posts(args: argparse.Namespace) -> None:
                 }
             )
         finally:
+            cancel_and_drain_future_maps(
+                pending_downloads,
+                proc_futures,
+                upload_futures,
+            )
             stats.add(
                 uploaded=local_uploaded, failed=local_failed, skipped=local_skipped
             )
@@ -1889,6 +2161,8 @@ def process_posts(args: argparse.Namespace) -> None:
             upload_executor.shutdown(wait=True)
         if process_executor is not None:
             process_executor.shutdown(wait=True)
+        for logger in (crop_logger, success_logger, failed_logger, state_logger):
+            logger.close()
 
     total_posts, total_uploaded, total_failed, total_skipped = stats.snapshot()
 
@@ -1899,12 +2173,13 @@ def process_posts(args: argparse.Namespace) -> None:
         total_failed,
         total_skipped,
     )
+    return 2 if total_failed > 0 else 0
 
 
 def main() -> None:
     """程序入口。"""
     args = parse_args()
-    process_posts(args)
+    raise SystemExit(process_posts(args))
 
 
 if __name__ == "__main__":

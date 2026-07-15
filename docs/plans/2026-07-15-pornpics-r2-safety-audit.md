@@ -190,3 +190,12 @@ git push -u origin codex/pornpics-r2-audit
 **Step 4: Draft PR**
 
 PR 说明必须列出：裁切算法未变、9/15/10/10 已锁定；目标/key/状态/格式修复；测试命令；旧状态默认失效并会安全重传的运行影响；未执行生产上传。
+
+---
+
+## 2026-07-15 复审里程碑记录
+
+- 裁切算法保持 cut_700w 原方案，上 9%、下 15%、左/右 10%，检测取信、两样本方向大值、候选排序和置信度未修改。
+- 续跑身份升级为 endpoint/account + bucket + run/input 指纹 + 完整 key；新增严格检测解析、必需水印样本失败整 post 零上传、退出码 1/2、持久 JSONL writer、批量 flush 和异常 Future cancel/drain。
+- 对真实 `watermark_detect_pornstars_001.csv` 做只读流式检查：1,198,980 行中 1,190,304 行有效；8,676 个空检测结果涉及 7,646 个 post，现按 post 隔离而不再静默视为无水印。
+- 保留的规模边界已写入 runbook：千万级状态集合内存、超长 post 的图片内存、无逐对象 `head_object`、输入必须为不可变快照；修复缺失检测应使用新 run ID 的 delta 批次。
