@@ -30,12 +30,13 @@ python -m pip install pillow pandas requests python-dotenv boto3 botocore tqdm p
 - `R2_SECRET_ACCESS_KEY`
 - `R2_BUCKET`
 - `R2_ENDPOINT`（可选）
+- `POST_CROP_RUN_ID`（非 dry-run 必填；每个逻辑输入批次唯一且稳定）
 - `POST_CROP_EXPECTED_R2_ENDPOINT`（非 dry-run 必填）
 - `POST_CROP_EXPECTED_R2_BUCKET`（非 dry-run 必填）
 - `POST_CROP_UPLOAD_KEY_PREFIX=cut`
 - `POST_CROP_EXPECTED_R2_PREFIX=cut`（非 dry-run 必填）
 
-实际 endpoint、bucket、prefix 必须与三项独立确认值完全一致，否则在任何下载或上传开始前退出。对象 key 固定为 `cut/{post_id}/{image_index}.webp`；不允许空前缀、首尾斜杠、反斜杠、`.`/`..` 路径段或带路径分隔符的 `post_id`。
+实际 endpoint、bucket、prefix 必须与三项独立确认值完全一致，否则在任何下载或上传开始前退出。对象 key 固定为 `cut/{post_id}/{image_index}.webp`；不允许空前缀、首尾斜杠、反斜杠、`.`/`..` 路径段或带路径分隔符的 `post_id`。检测 CSV 的布尔值、bbox 结构和 `has_watermark`/bbox 对应关系也会严格预检，坏行不会再静默按“无水印”处理。
 
 ## 使用方式
 
@@ -59,9 +60,11 @@ python post_crop_pipeline.py \
 
 ## 续跑状态
 
-新版状态按“endpoint/account + bucket + 完整 object key”去重，避免换桶或换前缀后把旧记录误当成已上传。旧版状态没有目标身份，默认忽略并重传；只有在人工核验旧状态确实属于当前三重确认目标后，才可显式使用 `--adopt-legacy-state`。`--force` 与 `--adopt-legacy-state` 互斥。
+新版状态按“endpoint/account + bucket + 当前 run 指纹 + 完整 object key”去重，避免换桶、换前缀或换输入批次后把旧记录误当成已上传。run 指纹绑定 `POST_CROP_RUN_ID`、检测/metadata 文件身份、下载模板、裁切策略与输出编码配置；新的逻辑批次必须使用新的 run ID。旧版状态缺少目标或 run 身份，默认忽略并重传；只有在人工核验其确实属于当前目标和当前批次后，才可显式使用 `--adopt-legacy-state`。`--force` 与 `--adopt-legacy-state` 互斥。
 
 未裁切且源文件已经是无旋转 EXIF 的 WebP 时直接复用原字节；JPEG 等其他格式会转码为 WebP，保证 `.webp` key、`image/webp` Content-Type 与真实字节一致。
+
+进程退出码为：`0` 全部成功、`1` 参数/输入/目标预检失败、`2` 运行中至少一张图片失败。检测为有水印并参与推断的 0/1 策略样本只要有一张下载或解码失败，该 post 本轮就零上传，避免用残缺样本推断整组裁切。
 
 ## 常用校验
 
