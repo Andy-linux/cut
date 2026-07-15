@@ -71,7 +71,7 @@ R2_KEY_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._=-]*$")
 CUT_700W_POLICY_PRESET = "cut_700w"
 RUN_FINGERPRINT_VERSION = "post_crop_run_v1"
 OUTPUT_WEBP_QUALITY = 90
-OUTPUT_WEBP_METHOD = 6
+OUTPUT_WEBP_METHOD = 0
 
 
 def load_env_file() -> Optional[Path]:
@@ -1182,7 +1182,7 @@ def crop_encode_worker(task: Dict[str, Any]) -> Dict[str, Any]:
     rect_norm = task.get("crop_rect_norm")
     should_apply = bool(task.get("plan_applied", False))
     webp_quality = int(task.get("webp_quality", 90))
-    webp_method = int(task.get("webp_method", 6))
+    webp_method = int(task.get("webp_method", OUTPUT_WEBP_METHOD))
 
     try:
         with Image.open(io.BytesIO(image_bytes)) as source_image:

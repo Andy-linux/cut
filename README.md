@@ -21,6 +21,8 @@ python -m pip install pillow pandas requests python-dotenv boto3 botocore tqdm p
 
 `post_crop_pipeline.py` 固定使用 `cut_700w` 预设：上 9%、下 15%、左 10%、右 10%。只读取每个 post 的 0/1 号检测图，先分别求裁切方案，再按方向取两张样本在 1536 规范空间里的较大裁切像素，最后投影到同 post 的全部图片。检测取信、候选搜索、方向顺序和置信度公式没有改动。
 
+WebP 输出固定使用 `quality=90, method=0`，优先提高 8/16 核批量机器的编码吞吐。编码参数纳入 run fingerprint，不会与旧 `method=6` 状态混用。
+
 ## 环境变量（R2）
 
 在 `.env` 中配置：

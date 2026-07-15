@@ -10,7 +10,7 @@
 - 批次由 `POST_CROP_RUN_ID` 和输入/策略指纹唯一约束；新的逻辑输入批次必须换 run ID，同一批次续跑必须保持不变。
 - 三项实际值必须分别等于 `POST_CROP_EXPECTED_R2_ENDPOINT + POST_CROP_EXPECTED_R2_BUCKET + POST_CROP_EXPECTED_R2_PREFIX`。
 - MediaPics 裁切对象 key 固定为 `cut/{post_id}/{image_index}.webp`。
-- 未裁切的源 WebP 直接复用原字节；其他格式和实际裁切图统一编码为 WebP，Content-Type 固定为 `image/webp`。
+- 未裁切的源 WebP 直接复用原字节；其他格式和实际裁切图统一使用 `quality=90, method=0` 编码为 WebP，Content-Type 固定为 `image/webp`。
 - 状态命中同时绑定 endpoint/account、bucket、run 指纹和完整 key，不能跨桶、跨前缀或跨输入批次复用。
 
 历史 cut_700w 日志使用的 key 也是 `cut/{post_id}/{image_index}.webp`。旧状态只有 `post_id/image_index/upload_key`，没有 endpoint/bucket，因此新版默认不信任其目标归属。
