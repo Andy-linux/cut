@@ -28,7 +28,24 @@ from requests.adapters import HTTPAdapter
 
 
 CUT_KEY_RE = re.compile(r"^cut/([^/]+)/([0-9]+)\.webp$")
-CONCURRENCY_LEVELS = (8, 16, 24, 32, 48, 64, 96, 128, 160, 192, 224, 256)
+CONCURRENCY_LEVELS = (
+    8,
+    16,
+    24,
+    32,
+    48,
+    64,
+    96,
+    128,
+    160,
+    192,
+    224,
+    256,
+    320,
+    384,
+    448,
+    512,
+)
 _HTTP_THREAD_LOCAL = threading.local()
 
 

@@ -567,6 +567,25 @@ def test_adaptive_concurrency_can_extend_to_256_after_healthy_windows() -> None:
     assert observed == [160, 192, 224, 256]
 
 
+def test_adaptive_concurrency_can_extend_to_512_after_healthy_windows() -> None:
+    controller = AdaptiveConcurrency(start=256, maximum=512)
+
+    observed = [
+        controller.evaluate(
+            WindowMetrics(
+                completed=5000,
+                failed=0,
+                throttled=0,
+                resets=0,
+                p95_seconds=3.0,
+            )
+        )
+        for _ in range(4)
+    ]
+
+    assert observed == [320, 384, 448, 512]
+
+
 def test_retry_delay_includes_jitter() -> None:
     assert retry_delay(0.5, 2, 0.2, random_uniform=lambda _a, _b: 0.1) == 2.1
 
