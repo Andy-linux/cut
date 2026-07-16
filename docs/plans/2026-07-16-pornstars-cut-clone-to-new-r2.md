@@ -137,3 +137,6 @@ r2_url      = {r2_base_url}cut/17798226/13.webp
 - 终审随后遍历 R2 全部 `cut/` 对象，与 SQLite 的每个 `destination_key + downloaded_bytes` 按二进制顺序逐条对账，再认证回读 20 个 reservoir 样本；对象数、总字节、逐 key/size 或样本 SHA/WebP/metadata 任一不符都不会生成完成标记。
 - 终审凭据必须用 endpoint/account/bucket 重算出与 run 相同的 `destination_id`；watcher 使用 `flock` 防止双实例竞争，分页具有重试和 continuation-token 回环检测。
 - 最终证据写入 `/opt/pornpics-r2-clone/state/final_audit.json`，仅审计成功时创建 `/opt/pornpics-r2-clone/state/final_audit.done`。
+- 生产扩容实测：128 并发时约 `10.18 MiB/s` 双向总吞吐、持续零失败；将控制阶梯扩到 160/192/224/256 后，256 并发连续三个 5,000 条窗口仍为失败 0，p95 约 `3.03–3.12` 秒。
+- 256 并发时实测约 `10.85 MiB/s` 下行、`10.93 MiB/s` 上行，FD 约 492、连接约 485、RSS 约 880 MiB，均低于 `nofile=1024` 和 8 GiB 内存预算。为保留 FD 安全余量，不继续提高上限。
+- 2026-07-16 16:56 UTC 快照：目标状态对象 `190,102`，其中 `verified=189,068`、`skipped_existing=1,034`、失败 0；终审 watcher 继续等待全量完成。
