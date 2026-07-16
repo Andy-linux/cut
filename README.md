@@ -77,6 +77,37 @@ python post_crop_pipeline.py --help
 python wds_r2_pipeline.py --help
 ```
 
+## cut 对象克隆到新 R2
+
+`r2_clone_pipeline.py` 按 `completed_cut_manifest.parquet` 的 `new_r2_key`，把
+`https://data.example-media.test/{new_r2_key}` 原字节克隆到新桶的相同 key。
+图片只经过受限内存，不写临时图片文件，也不删除源数据。
+
+每个完成对象在 SQLite 状态库中记录 `r2_base_url`、`r2_url`、`r2_sha256`、
+字节数、Content-MD5、ETag、GET/PUT/HEAD 尝试次数和完成状态。R2 URL 从
+boto3/botocore 实际生成的请求地址解析并去掉签名参数，不使用 `s3://` URI。
+
+先执行 dry-run：
+
+```bash
+python r2_clone_pipeline.py \
+  --manifest /path/completed_cut_manifest.parquet \
+  --env-file /secure/path/gallery-cropped-v1.env \
+  --state-db /path/state/clone.sqlite \
+  --run-id gallery-cut-clone-YYYYMMDD-v1 \
+  --expected-bucket gallery-cropped-v1 \
+  --dry-run
+```
+
+真实运行默认从并发 8 起步，并按错误率逐级抬升，自动上限为 128。
+生产写入还必须显式传入 `--expected-manifest-sha256`、
+`--expected-manifest-rows`、`--expected-source-base-url` 和 `--confirm-write`；
+状态身份绑定 endpoint/account/bucket/key。上传使用 `If-None-Match: *` 条件 PUT：
+目标已有同 key 时只做 HEAD 核验，长度和 SHA-256 metadata 一致才记为
+`skipped_existing`，否则失败关闭，绝不静默覆盖。运行计数与心跳会周期性写入
+SQLite；可捕获的应用异常会写失败摘要。进程级强制中断可能保留 `running`
+状态，但可由最后心跳识别，续跑仍从已持久化对象恢复。
+
 ## 说明
 
 - 产物与运行日志通常是本地运行态文件，不建议提交到仓库。
