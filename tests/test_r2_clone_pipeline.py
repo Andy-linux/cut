@@ -1,5 +1,7 @@
 import base64
 import hashlib
+import sqlite3
+import threading
 from pathlib import Path
 
 import pyarrow as pa
@@ -203,6 +205,7 @@ def test_clone_object_streams_in_memory_and_records_r2_urls_and_sha256() -> None
     )
     assert result.r2_sha256 == expected_sha256
     assert result.uploaded_bytes == len(WEBP_BYTES)
+    assert result.source_size_mismatch is False
     assert r2.put_calls[0]["Body"] == WEBP_BYTES
     assert r2.put_calls[0]["Key"] == item.destination_key
     assert r2.put_calls[0]["IfNoneMatch"] == "*"
@@ -212,13 +215,16 @@ def test_clone_object_streams_in_memory_and_records_r2_urls_and_sha256() -> None
     ]
 
 
-def test_clone_object_rejects_length_mismatch_before_upload() -> None:
+@pytest.mark.parametrize("manifest_bytes", [len(WEBP_BYTES) - 1, len(WEBP_BYTES) + 1])
+def test_valid_source_size_drift_is_audited_and_uploaded(
+    manifest_bytes: int, tmp_path: Path
+) -> None:
     item = ManifestItem(
         post_id="17798226",
         image_index=13,
         image_name="13.webp",
         destination_key="cut/17798226/13.webp",
-        expected_bytes=len(WEBP_BYTES) + 1,
+        expected_bytes=manifest_bytes,
     )
     r2 = FakeR2Client()
     config = CloneConfig(
@@ -237,9 +243,198 @@ def test_clone_object_rejects_length_mismatch_before_upload() -> None:
         sleep=lambda _seconds: None,
     )
 
+    assert result.status == "verified"
+    assert result.expected_bytes == manifest_bytes
+    assert result.downloaded_bytes == len(WEBP_BYTES)
+    assert result.source_size_mismatch is True
+    assert r2.put_calls[0]["ContentLength"] == len(WEBP_BYTES)
+    assert r2.put_calls[0]["Metadata"]["manifest-bytes"] == str(manifest_bytes)
+    assert r2.put_calls[0]["Metadata"]["source-size-mismatch"] == "true"
+    store = CloneStateStore(tmp_path / f"mismatch-{manifest_bytes}.sqlite")
+    store.record_result(result)
+    row = store.get_object(item.destination_key, destination_id=result.destination_id)
+    assert row["source_size_mismatch"] == 1
+    store.close()
+
+
+class FailingPutR2(FakeR2Client):
+    def put_object(self, **kwargs):
+        self.put_calls.append(kwargs)
+        raise RuntimeError("target unavailable")
+
+
+def test_source_size_drift_is_preserved_when_upload_fails() -> None:
+    item = ManifestItem(
+        post_id="17798226",
+        image_index=13,
+        image_name="13.webp",
+        destination_key="cut/17798226/13.webp",
+        expected_bytes=len(WEBP_BYTES) - 1,
+    )
+
+    result = clone_object(
+        item,
+        config=CloneConfig(
+            source_base_url="https://pornstar-data.mikolab.bid/",
+            destination_bucket="pornpics-cropped-v1",
+            run_id="test-run",
+            download_retries=0,
+            upload_retries=0,
+        ),
+        r2_client=FailingPutR2(),
+        memory_budget=MemoryBudget(1024),
+        http_get=lambda *_args, **_kwargs: FakeResponse(),
+        sleep=lambda _seconds: None,
+    )
+
+    assert result.status == "failed"
+    assert result.source_size_mismatch is True
+    assert result.downloaded_bytes == len(WEBP_BYTES)
+
+
+class TruncatedResponse(FakeResponse):
+    headers = {
+        "Content-Type": "image/webp",
+        "Content-Length": str(len(WEBP_BYTES) + 1),
+    }
+
+
+def test_clone_object_rejects_body_length_different_from_response_header() -> None:
+    item = ManifestItem(
+        post_id="17798226",
+        image_index=13,
+        image_name="13.webp",
+        destination_key="cut/17798226/13.webp",
+        expected_bytes=len(WEBP_BYTES) + 1,
+    )
+    r2 = FakeR2Client()
+
+    result = clone_object(
+        item,
+        config=CloneConfig(
+            source_base_url="https://pornstar-data.mikolab.bid/",
+            destination_bucket="pornpics-cropped-v1",
+            run_id="test-run",
+            download_retries=0,
+        ),
+        r2_client=r2,
+        memory_budget=MemoryBudget(1024),
+        http_get=lambda *_args, **_kwargs: TruncatedResponse(),
+        sleep=lambda _seconds: None,
+    )
+
     assert result.status == "failed"
     assert "length" in (result.error or "").lower()
     assert r2.put_calls == []
+
+
+class SizedResponse(FakeResponse):
+    def __init__(self, payload: bytes, headers=None):
+        self.payload = payload
+        self.headers = headers or {
+            "Content-Type": "image/webp",
+            "Content-Length": str(len(payload)),
+        }
+
+    def iter_content(self, chunk_size: int):
+        assert chunk_size > 0
+        yield self.payload
+
+
+def test_source_larger_than_single_object_memory_budget_fails_without_waiting() -> None:
+    payload = WEBP_BYTES + b"x" * (55 - len(WEBP_BYTES))
+    item = ManifestItem(
+        post_id="17798226",
+        image_index=13,
+        image_name="13.webp",
+        destination_key="cut/17798226/13.webp",
+        expected_bytes=40,
+    )
+    result_box = []
+
+    def run() -> None:
+        result_box.append(
+            clone_object(
+                item,
+                config=CloneConfig(
+                    source_base_url="https://pornstar-data.mikolab.bid/",
+                    destination_bucket="pornpics-cropped-v1",
+                    run_id="test-run",
+                    download_retries=0,
+                ),
+                r2_client=FakeR2Client(),
+                memory_budget=MemoryBudget(100),
+                http_get=lambda *_args, **_kwargs: SizedResponse(payload),
+                sleep=lambda _seconds: None,
+            )
+        )
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(timeout=1)
+
+    assert not thread.is_alive(), "memory reservation deadlocked"
+    assert result_box[0].status == "failed"
+    assert "exceed memory budget" in (result_box[0].error or "")
+
+
+class BarrierHeaders(dict):
+    def __init__(self, payload_length: int, barrier: threading.Barrier):
+        super().__init__(
+            {
+                "Content-Type": "image/webp",
+                "Content-Length": str(payload_length),
+            }
+        )
+        self.barrier = barrier
+
+    def get(self, key, default=None):
+        if key == "Content-Length":
+            self.barrier.wait(timeout=2)
+        return super().get(key, default)
+
+
+def test_two_workers_with_larger_source_sizes_do_not_deadlock() -> None:
+    payload = WEBP_BYTES + b"x" * 40
+    barrier = threading.Barrier(2)
+    item = ManifestItem(
+        post_id="17798226",
+        image_index=13,
+        image_name="13.webp",
+        destination_key="cut/17798226/13.webp",
+        expected_bytes=len(WEBP_BYTES),
+    )
+    results = []
+    budget = MemoryBudget(len(payload) * 2)
+
+    def run() -> None:
+        results.append(
+            clone_object(
+                item,
+                config=CloneConfig(
+                    source_base_url="https://pornstar-data.mikolab.bid/",
+                    destination_bucket="pornpics-cropped-v1",
+                    run_id="test-run",
+                    download_retries=0,
+                ),
+                r2_client=FakeR2Client(),
+                memory_budget=budget,
+                http_get=lambda *_args, **_kwargs: SizedResponse(
+                    payload,
+                    BarrierHeaders(len(payload), barrier),
+                ),
+                sleep=lambda _seconds: None,
+            )
+        )
+
+    threads = [threading.Thread(target=run, daemon=True) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=3)
+
+    assert all(not thread.is_alive() for thread in threads), "workers deadlocked"
+    assert [result.status for result in results] == ["verified", "verified"]
 
 
 def test_state_store_persists_r2_url_sha256_and_resume_status(tmp_path: Path) -> None:
@@ -287,6 +482,7 @@ def test_state_store_persists_r2_url_sha256_and_resume_status(tmp_path: Path) ->
     assert row["r2_base_url"].startswith("https://")
     assert row["r2_url"].endswith(item.destination_key)
     assert row["r2_sha256"] == hashlib.sha256(WEBP_BYTES).hexdigest()
+    assert row["source_size_mismatch"] == 0
     assert store.completed_keys(
         [item.destination_key], destination_id=destination_id
     ) == {item.destination_key}
@@ -299,6 +495,26 @@ def test_state_store_persists_r2_url_sha256_and_resume_status(tmp_path: Path) ->
         ),
     ) == set()
     store.close()
+
+
+def test_state_store_migrates_source_size_mismatch_column(tmp_path: Path) -> None:
+    state_path = tmp_path / "old-state.sqlite"
+    store = CloneStateStore(state_path)
+    store.close()
+    connection = sqlite3.connect(state_path)
+    connection.execute("ALTER TABLE objects DROP COLUMN source_size_mismatch")
+    connection.commit()
+    connection.close()
+
+    migrated = CloneStateStore(state_path)
+    migrated.close()
+    connection = sqlite3.connect(state_path)
+    columns = {
+        row[1]
+        for row in connection.execute("PRAGMA table_info(objects)").fetchall()
+    }
+    assert "source_size_mismatch" in columns
+    connection.close()
 
 
 def test_adaptive_concurrency_ramps_up_and_backs_off() -> None:
