@@ -120,3 +120,15 @@ r2_url      = {r2_base_url}cut/17798226/13.webp
 - 真实 canary 已完成 1,000 条、失败 0，认证回读样本的 SHA-256、长度和 WebP 文件头全部一致。
 - 全量初跑发现历史清单长度与当前源对象存在少量稳定分歧；串行重复取样确认源 WebP、ETag、SHA-256 和 body 长度稳定。传输合约已修正为“响应自洽 + SHA/HEAD 验证”，并新增 `source_size_mismatch` 审计字段。
 - 内存预算在取得源 Content-Length 后一次性申请实际长度的两倍，并持续持有到 PUT/HEAD 完成；单对象超预算立即失败，多 worker 长度上浮测试确认无部分配额互锁。
+
+## 生产运行记录
+
+- 执行主机：`gallery-upload-fin-03`（`95.133.252.95`），运行根目录 `/opt/gallery-r2-clone`。
+- 目标 `r2_base_url`：`https://5f3daefd60c515dd15faad05ec4d729d.r2.cloudflarestorage.com/gallery-cropped-v1/`。
+- 首次 10 条并发 2 和累计 1,000 条并发 8 的 canary 均为零失败；目标认证回读的 SHA-256、长度和 WebP 文件头一致。
+- 发现并修复历史清单长度分歧后，对前 12,000 条做固定并发 4 的有界续跑：`11,559` 条状态跳过、`441` 条提交并全部成功，最终该范围失败为 0。
+- 有界续跑中恢复了 `287` 条“目标已写入但 SQLite 未提交”的对象，均经条件 PUT 412 与 HEAD/SHA 核验记为 `skipped_existing`，未覆盖目标。
+- 全量任务已在 `tmux:r2clone_full` 恢复，状态库 `/opt/gallery-r2-clone/state/clone.sqlite`，日志 `/opt/gallery-r2-clone/logs/full.log`，完成摘要将写入 `/opt/gallery-r2-clone/state/full_summary.json`。
+- 2026-07-16 16:14 UTC 快照：目标状态对象 `30,560`，其中 `verified=30,045`、`skipped_existing=515`、失败 0；并发已从 8 逐级升至 128，最近窗口约 4,198 条/分钟、p95 约 2.36 秒。
+- 进程 RSS 约 504 MiB，整机可用内存约 123 GiB，状态目录约 31 MiB，磁盘剩余约 158 GiB；图片仍未落盘。
+- 该快照表示任务健康运行中，不表示 6,436,400 条已经全部完成；最终以 run 状态、对象计数和目标回读对账为准。
