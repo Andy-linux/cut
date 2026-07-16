@@ -152,3 +152,6 @@ r2_url      = {r2_base_url}cut/17798226/13.webp
 - 2026-07-16 17:28 UTC 做不停机中期审计：流式检查当时已有的 `430,065` 条状态记录，key/source_key、规范 run、`r2_base_url`、`r2_url`、64 位 `r2_sha256` 及状态对应的字节语义均为 0 违规。`verified` 要求上传字节等于下载字节；`skipped_existing` 的 `uploaded_bytes=0` 表示本次条件 PUT 未覆盖目标，目标长度与 SHA 已由 HEAD 验证。
 - 中期审计同时对最近 5 个目标对象做认证 R2 GET，全部通过目标长度、原字节 SHA-256、WebP 文件头和对象 metadata SHA 校验。审计结束时成功对象 `436,325`，其中 `verified=432,102`、`skipped_existing=4,223`、失败 0；最近四个 512 窗口 p95 为 2.95/2.91/2.88/2.79 秒。
 - 2026-07-16 17:33 UTC 越过 50 万里程碑：成功对象 `504,976`，其中 `verified=500,753`、`skipped_existing=4,223`、失败 0；缺失/异常 `r2_sha256` 为 0，非规范 run 对象为 0。512 并发最近窗口 p95 约 2.58–2.85 秒，FD 约 989、连接约 982、RSS 约 1.34 GiB，上传与终审 watcher 均继续在线。
+- 2026-07-16 18:10 UTC 完成 100 万里程碑不停机审计：流式检查快照内 `1,019,511` 条状态记录，key/source_key、规范 run、`r2_base_url`、`r2_url`、`r2_sha256` 和状态字节语义均为 0 违规；其中 `verified=1,015,288`、`skipped_existing=4,223`、失败 0，记录的目标原字节合计 `110,346,351,552`。
+- 该快照有 `12,356` 条 `source_size_mismatch`，均为当前源对象与历史清单长度不同的审计标记，传输仍以当前响应自洽、SHA 和目标 HEAD 为准。使用固定种子 reservoir 选取 10 个跨 key 分布样本做认证 R2 GET，长度、SHA-256、WebP 文件头和 metadata SHA 全部通过。
+- 100 万审计时 runner 仍为 512 并发，FD 约 989、连接约 982、RSS 约 1.61 GiB，整机可用内存约 122 GiB、磁盘剩余约 157 GiB；上传与终审 watcher 均在线。
