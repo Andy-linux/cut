@@ -132,3 +132,8 @@ r2_url      = {r2_base_url}cut/17798226/13.webp
 - 2026-07-16 16:14 UTC 快照：目标状态对象 `30,560`，其中 `verified=30,045`、`skipped_existing=515`、失败 0；并发已从 8 逐级升至 128，最近窗口约 4,198 条/分钟、p95 约 2.36 秒。
 - 进程 RSS 约 504 MiB，整机可用内存约 123 GiB，状态目录约 31 MiB，磁盘剩余约 158 GiB；图片仍未落盘。
 - 该快照表示任务健康运行中，不表示 6,436,400 条已经全部完成；最终以 run 状态、对象计数和目标回读对账为准。
+- 已新增完成后自动终审器 `r2_clone_finalize.py` 与单实例 watcher：只有 `full.exit=0` 且 SQLite run 为 `complete`、成功对象恰好 `6,436,400` 时才继续。
+- 终审会流式导出 `/opt/gallery-r2-clone/exports/final_clone_manifest.parquet`，记录 post/image/key、`r2_base_url`、`r2_url`、`r2_sha256`、字节数、mismatch 与状态，并记录文件 SHA-256。
+- 终审随后遍历 R2 全部 `cut/` 对象，与 SQLite 的每个 `destination_key + downloaded_bytes` 按二进制顺序逐条对账，再认证回读 20 个 reservoir 样本；对象数、总字节、逐 key/size 或样本 SHA/WebP/metadata 任一不符都不会生成完成标记。
+- 终审凭据必须用 endpoint/account/bucket 重算出与 run 相同的 `destination_id`；watcher 使用 `flock` 防止双实例竞争，分页具有重试和 continuation-token 回环检测。
+- 最终证据写入 `/opt/gallery-r2-clone/state/final_audit.json`，仅审计成功时创建 `/opt/gallery-r2-clone/state/final_audit.done`。
