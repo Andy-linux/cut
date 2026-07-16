@@ -27,7 +27,7 @@ import requests
 from requests.adapters import HTTPAdapter
 
 CUT_KEY_RE = re.compile(r"^cut/([^/]+)/([0-9]+)\.webp$")
-CONCURRENCY_LEVELS = (8, 16, 24, 32, 48, 64, 96, 128)
+CONCURRENCY_LEVELS = (8, 16, 24, 32, 48, 64, 96, 128, 160, 192, 224, 256)
 _HTTP_THREAD_LOCAL = threading.local()
 
 def utc_now() -> str:
