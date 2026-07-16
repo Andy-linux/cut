@@ -109,7 +109,7 @@ r2_url      = {r2_base_url}cut/17798226/13.webp
 
 用户已授权正式执行；真实 canary 启动前仍必须打印脱敏后的目标 bucket、endpoint 摘要、源/目标 key 示例、清单 SHA-256 和计划对象数，确认没有把 `r2_key` 与 `new_r2_key` 混用。
 
-生产入口还必须显式提供并精确匹配：清单 SHA-256、`6,436,400` 行、源 base URL、目标 bucket 和 `--confirm-write`。任何一项不匹配都在创建 R2 客户端前失败。
+生产入口还必须显式提供并精确匹配：run ID、清单 SHA-256、`6,436,400` 行、源 base URL、目标 bucket 和 `--confirm-write`。任何一项不匹配都在创建 R2 客户端前失败。
 
 ## 2026-07-16 实施里程碑
 
@@ -140,7 +140,12 @@ r2_url      = {r2_base_url}cut/17798226/13.webp
 - 生产扩容实测：128 并发时约 `10.18 MiB/s` 双向总吞吐、持续零失败；将控制阶梯扩到 160/192/224/256 后，256 并发连续三个 5,000 条窗口仍为失败 0，p95 约 `3.03–3.12` 秒。
 - 256 并发时实测约 `10.85 MiB/s` 下行、`10.93 MiB/s` 上行，FD 约 492、连接约 485、RSS 约 880 MiB。系统 hard nofile 为 1,048,576；最终 wrapper 使用 `ulimit -n 4096`，512 并发是本次任务的最终上限，不再继续提高。
 - 2026-07-16 16:56 UTC 快照：目标状态对象 `190,102`，其中 `verified=189,068`、`skipped_existing=1,034`、失败 0；终审 watcher 继续等待全量完成。
-- 2026-07-16 17:10 UTC 使用相同 `run_id` 部署 512 上限版本并续跑；wrapper 的软 `nofile` 已核实为 4,096。旧 runner 收到 Ctrl-C 后超过 120 秒仍停在工作线程收尾，随后用 SIGTERM 结束；目标条件写与状态恢复生效，`skipped_existing` 增加 1,117 条，未覆盖同 key 对象且失败仍为 0。
+- 2026-07-16 17:10 UTC 首次部署 512 上限版本，wrapper 的软 `nofile` 已核实为 4,096。旧 runner 收到 Ctrl-C 后超过 120 秒仍停在工作线程收尾，随后用 SIGTERM 结束；目标条件写与状态恢复生效，`skipped_existing` 增加 1,117 条，未覆盖同 key 对象且失败仍为 0。
 - 自适应阶梯 `256 -> 320 -> 384 -> 448 -> 512` 的升级窗口均失败 0；冷启动首窗 p95 为 6.843 秒，随后 320/384/448 的 p95 分别恢复到 2.564/2.736/2.757 秒。
 - 512 并发连续三个 5,000 条稳态窗口失败 0，p95 为 2.872/2.868/2.850 秒。10 秒网络实测约 `23.62 MiB/s` 下行、`23.64 MiB/s` 上行，总计 `47.25 MiB/s`；FD 约 976、连接约 969、RSS 约 1.22 GiB，均明显低于已配置上限。
 - 2026-07-16 17:14 UTC 快照：目标状态对象 `296,142`，其中 `verified=293,991`、`skipped_existing=2,151`、失败 0；`tmux:r2clone_full` 与 `tmux:r2clone_finalize` 均在线，512 作为正式最终并发上限继续运行。
+- 17:16 UTC 过程审计发现首次 512 wrapper 把规范 `media_items-cut-...` 错拼为 `mediaostars-cut-...`。目标 bucket、destination ID、key、条件写与 SHA 合约均未改变，因此对象字节和 key 未传错；影响仅限 SQLite 的对象/并发事件归属与 run 心跳。
+- 停止该进程后先生成一致性备份 `/opt/gallery-r2-clone/state/clone.before-run-id-fix.20260716T171915Z.sqlite`，大小 `312,823,808` 字节，SHA-256 为 `4f9dbda2b14dd68959593015f68a0d94183462fcb92e8df3a7c2f45a0f3e95de`。随后单事务把 `71,716` 个成功对象和 `14` 条并发事件迁回规范 run；错误 run 保留为 `superseded_run_id_typo` 审计记录，迁移后错误 run 下对象为 0。
+- 17:19 UTC 已用正确 `media_items-cut-...` 参数恢复全量任务；规范 run 心跳恢复更新，对象记录全部归一。生产闸门新增独立 `--expected-run-id`，后续任何 run ID 拼写分歧都会在创建 R2 客户端前失败。
+- 新闸门在远端用错误 `mediaostars-cut-...` 做只读负向验证：进程以 exit 1 返回 `run ID does not match independent confirmation`，且未创建探针状态库或 R2 客户端。完整测试为 105 passed，Ruff、mypy、编译和 diff 检查均通过。
+- 2026-07-16 17:24 UTC 修复后快照：成功对象 `383,718`，其中 `verified=379,495`、`skipped_existing=4,223`、失败 0；错误 run 下对象为 0，规范 run 心跳更新正常。512 并发恢复后连续六个稳态窗口 p95 约 2.90–3.05 秒，两个 tmux 会话继续在线。
