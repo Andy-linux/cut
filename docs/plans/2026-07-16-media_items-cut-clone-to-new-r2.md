@@ -149,3 +149,5 @@ r2_url      = {r2_base_url}cut/17798226/13.webp
 - 17:19 UTC 已用正确 `media_items-cut-...` 参数恢复全量任务；规范 run 心跳恢复更新，对象记录全部归一。生产闸门新增独立 `--expected-run-id`，后续任何 run ID 拼写分歧都会在创建 R2 客户端前失败。
 - 新闸门在远端用错误 `mediaostars-cut-...` 做只读负向验证：进程以 exit 1 返回 `run ID does not match independent confirmation`，且未创建探针状态库或 R2 客户端。完整测试为 105 passed，Ruff、mypy、编译和 diff 检查均通过。
 - 2026-07-16 17:24 UTC 修复后快照：成功对象 `383,718`，其中 `verified=379,495`、`skipped_existing=4,223`、失败 0；错误 run 下对象为 0，规范 run 心跳更新正常。512 并发恢复后连续六个稳态窗口 p95 约 2.90–3.05 秒，两个 tmux 会话继续在线。
+- 2026-07-16 17:28 UTC 做不停机中期审计：流式检查当时已有的 `430,065` 条状态记录，key/source_key、规范 run、`r2_base_url`、`r2_url`、64 位 `r2_sha256` 及状态对应的字节语义均为 0 违规。`verified` 要求上传字节等于下载字节；`skipped_existing` 的 `uploaded_bytes=0` 表示本次条件 PUT 未覆盖目标，目标长度与 SHA 已由 HEAD 验证。
+- 中期审计同时对最近 5 个目标对象做认证 R2 GET，全部通过目标长度、原字节 SHA-256、WebP 文件头和对象 metadata SHA 校验。审计结束时成功对象 `436,325`，其中 `verified=432,102`、`skipped_existing=4,223`、失败 0；最近四个 512 窗口 p95 为 2.95/2.91/2.88/2.79 秒。
