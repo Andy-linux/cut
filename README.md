@@ -84,7 +84,9 @@ python wds_r2_pipeline.py --help
 图片只经过受限内存，不写临时图片文件，也不删除源数据。
 
 每个完成对象在 SQLite 状态库中记录 `r2_base_url`、`r2_url`、`r2_sha256`、
-字节数、Content-MD5、ETag、GET/PUT/HEAD 尝试次数和完成状态。R2 URL 从
+清单/实际字节数、`source_size_mismatch`、Content-MD5、ETag、GET/PUT/HEAD
+尝试次数和完成状态。清单 `bytes` 是审计基线；当前源响应的声明长度必须与
+实际 body 一致，但源对象发生稳定变更时不会因历史长度不同而漏克隆。R2 URL 从
 boto3/botocore 实际生成的请求地址解析并去掉签名参数，不使用 `s3://` URI。
 
 先执行 dry-run：

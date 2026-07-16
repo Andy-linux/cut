@@ -15,7 +15,7 @@ import statistics
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -88,6 +88,7 @@ class CloneResult:
     completed_at: str
     error: Optional[str]
     destination_id: str = ""
+    source_size_mismatch: bool = False
 
 @dataclass(frozen=True)
 class WindowMetrics:
@@ -418,6 +419,7 @@ def _failed_result(
     get_attempts: int = 0,
     put_attempts: int = 0,
     head_attempts: int = 0,
+    source_size_mismatch: bool = False,
 ) -> CloneResult:
     return CloneResult(
         run_id=config.run_id,
@@ -445,6 +447,7 @@ def _failed_result(
         completed_at=utc_now(),
         error=error,
         destination_id=config.destination_id,
+        source_size_mismatch=source_size_mismatch,
     )
 
 def _is_not_found_error(exc: Exception) -> bool:
@@ -522,9 +525,10 @@ def clone_object(
     uploaded_bytes = 0
     r2_sha256: Optional[str] = None
     content_md5: Optional[str] = None
+    source_size_mismatch = False
 
     try:
-        with memory_budget.reserve(item.expected_bytes * 2):
+        with ExitStack() as memory_reservations:
             payload: Optional[bytes] = None
             last_get_error = "download failed"
             for attempt in range(config.download_retries + 1):
@@ -542,27 +546,37 @@ def clone_object(
                         if not content_type.lower().startswith("image/webp"):
                             raise ValueError(f"unexpected content type {content_type!r}")
                         content_length = response.headers.get("Content-Length")
-                        if (
-                            content_length is not None
-                            and int(content_length) != item.expected_bytes
-                        ):
-                            raise ValueError(
-                                "content length mismatch: "
-                                f"expected={item.expected_bytes}, actual={content_length}"
+                        declared_bytes = (
+                            int(content_length) if content_length is not None else None
+                        )
+                        if declared_bytes is not None and declared_bytes <= 0:
+                            raise ValueError("invalid source Content-Length")
+                        reserved_payload_bytes = declared_bytes or item.expected_bytes
+                        with ExitStack() as attempt_reservation:
+                            attempt_reservation.enter_context(
+                                memory_budget.reserve(reserved_payload_bytes * 2)
                             )
-                        buffer = bytearray()
-                        for chunk in response.iter_content(config.chunk_size):
-                            if not chunk:
-                                continue
-                            buffer.extend(chunk)
-                            if len(buffer) > item.expected_bytes:
-                                raise ValueError("download length exceeds manifest bytes")
-                        if len(buffer) != item.expected_bytes:
-                            raise ValueError(
-                                "download length mismatch: "
-                                f"expected={item.expected_bytes}, actual={len(buffer)}"
+                            buffer = bytearray()
+                            for chunk in response.iter_content(config.chunk_size):
+                                if not chunk:
+                                    continue
+                                buffer.extend(chunk)
+                                if len(buffer) > reserved_payload_bytes:
+                                    raise ValueError(
+                                        "download length exceeds reserved bytes"
+                                    )
+                            if (
+                                declared_bytes is not None
+                                and len(buffer) != declared_bytes
+                            ):
+                                raise ValueError(
+                                    "response body length mismatch: "
+                                    f"declared={declared_bytes}, actual={len(buffer)}"
+                                )
+                            payload = bytes(buffer)
+                            memory_reservations.enter_context(
+                                attempt_reservation.pop_all()
                             )
-                        payload = bytes(buffer)
                         break
                 except Exception as exc:
                     last_get_error = str(exc)
@@ -585,6 +599,8 @@ def clone_object(
                     r2_url=r2_url,
                     get_attempts=get_attempts,
                 )
+            downloaded_bytes = len(payload)
+            source_size_mismatch = downloaded_bytes != item.expected_bytes
             if not (
                 payload.startswith(b"RIFF")
                 and len(payload) >= 12
@@ -600,10 +616,10 @@ def clone_object(
                     r2_url=r2_url,
                     downloaded_bytes=len(payload),
                     get_attempts=get_attempts,
+                    source_size_mismatch=source_size_mismatch,
                 )
 
             r2_sha256, content_md5 = compute_hashes(payload)
-            downloaded_bytes = len(payload)
 
             put_response: Optional[Mapping[str, Any]] = None
             destination_preexisted = False
@@ -623,6 +639,8 @@ def clone_object(
                             "sha256": r2_sha256,
                             "source-key": item.destination_key,
                             "run-id": config.run_id,
+                            "manifest-bytes": str(item.expected_bytes),
+                            "source-size-mismatch": str(source_size_mismatch).lower(),
                         },
                     )
                     break
@@ -653,6 +671,7 @@ def clone_object(
                     downloaded_bytes=len(payload),
                     get_attempts=get_attempts,
                     put_attempts=put_attempts,
+                    source_size_mismatch=source_size_mismatch,
                 )
             uploaded_bytes = 0 if destination_preexisted else len(payload)
             head, attempts, not_found, last_head_error = _head_with_retries(
@@ -682,6 +701,7 @@ def clone_object(
                     get_attempts=get_attempts,
                     put_attempts=put_attempts,
                     head_attempts=head_attempts,
+                    source_size_mismatch=source_size_mismatch,
                 )
             metadata = {str(k).lower(): str(v) for k, v in head.get("Metadata", {}).items()}
             if int(head.get("ContentLength", -1)) != len(payload) or metadata.get(
@@ -707,6 +727,7 @@ def clone_object(
                     get_attempts=get_attempts,
                     put_attempts=put_attempts,
                     head_attempts=head_attempts,
+                    source_size_mismatch=source_size_mismatch,
                 )
 
             if destination_preexisted:
@@ -736,6 +757,7 @@ def clone_object(
                     completed_at=utc_now(),
                     error=None,
                     destination_id=config.destination_id,
+                    source_size_mismatch=source_size_mismatch,
                 )
 
             assert put_response is not None
@@ -768,6 +790,7 @@ def clone_object(
                 completed_at=utc_now(),
                 error=None,
                 destination_id=config.destination_id,
+                source_size_mismatch=source_size_mismatch,
             )
     except Exception as exc:
         return _failed_result(
@@ -785,6 +808,7 @@ def clone_object(
             get_attempts=get_attempts,
             put_attempts=put_attempts,
             head_attempts=head_attempts,
+            source_size_mismatch=source_size_mismatch,
         )
 
 class CloneStateStore:
@@ -839,6 +863,7 @@ class CloneStateStore:
                 expected_bytes INTEGER NOT NULL,
                 downloaded_bytes INTEGER NOT NULL,
                 uploaded_bytes INTEGER NOT NULL,
+                source_size_mismatch INTEGER NOT NULL DEFAULT 0,
                 status TEXT NOT NULL,
                 etag TEXT,
                 version_id TEXT,
@@ -875,6 +900,17 @@ class CloneStateStore:
             )
             self._connection.execute(
                 "UPDATE runs SET last_heartbeat = COALESCE(completed_at, started_at, '')"
+            )
+        object_columns = {
+            str(row[1])
+            for row in self._connection.execute("PRAGMA table_info(objects)").fetchall()
+        }
+        if "source_size_mismatch" not in object_columns:
+            self._connection.execute(
+                """
+                ALTER TABLE objects
+                ADD COLUMN source_size_mismatch INTEGER NOT NULL DEFAULT 0
+                """
             )
         self._connection.commit()
 

@@ -17,7 +17,7 @@
 - key 必须匹配 `^cut/[^/]+/[0-9]+\.webp$`。
 - 禁止去掉 `cut/`，也禁止生成 `cut/cut/...`。
 - `cropped=true` 为 `6,158,130` 条，`cropped=false` 为 `278,270` 条；本次按完整 `6,436,400` 条迁移。
-- 清单输出总字节数为 `720,369,353,848`，远端不允许全量暂存图片。
+- 清单输出总字节数为 `720,369,353,848`，作为历史审计基线；当前源对象可能有少量稳定变更，远端不允许全量暂存图片。
 
 示例映射：
 
@@ -50,7 +50,7 @@ r2_url      = {r2_base_url}cut/17798226/13.webp
 - `destination_bucket`、`destination_key`
 - `r2_url`：记录去掉签名查询参数后的实际 canonical R2 HTTP URL，禁止保存 presigned token
 - `r2_sha256`：源图片原字节 SHA-256，同时写入目标对象 metadata，供后续去重与完整性核验
-- `expected_bytes`、`downloaded_bytes`、`uploaded_bytes`
+- `expected_bytes`、`downloaded_bytes`、`uploaded_bytes`、`source_size_mismatch`
 - `content_md5`、R2 `etag`/`version_id`（若返回）
 - `status`：`verified/skipped_existing/failed`
 - GET/PUT/HEAD 尝试次数、错误摘要和各阶段时间
@@ -63,12 +63,13 @@ r2_url      = {r2_base_url}cut/17798226/13.webp
 
 1. 根据 `new_r2_key` 构造源 URL。
 2. HTTP GET 分块读入受限内存缓冲区；不创建图片临时文件。
-3. 校验 HTTP 状态、`image/webp`、RIFF/WEBP 文件头和清单字节数。
+3. 校验 HTTP 状态、`image/webp`、RIFF/WEBP 文件头，并要求响应声明的 Content-Length 与实际 body 长度一致。
 4. 在内存中计算 SHA-256 与 Content-MD5。
-5. 使用 `If-None-Match: *` 条件 PUT，把同一字节串写入相同 key，不做任何图像变换，并把哈希、源 key 和 run ID 写入对象 metadata。
-6. 条件 PUT 返回 412 时说明 key 已存在；执行 HEAD，同长度且 SHA-256 metadata 一致才标记 `skipped_existing`，否则失败关闭。409 条件请求冲突只重试条件 PUT，不降级成覆盖写。
-7. 新写入成功后执行 `head_object`，核对 Content-Length 和 SHA-256 metadata 后标记 `verified`。
-8. 释放内存，处理下一对象。正常新对象只需要一次目标 HEAD，避免全量执行额外的写前 HEAD。
+5. 将清单 `expected_bytes` 与实际 `downloaded_bytes` 比较并记录 `source_size_mismatch`；历史长度不同只触发审计标记，不覆盖当前源 URL 的传输权威性。
+6. 使用 `If-None-Match: *` 条件 PUT，把同一字节串写入相同 key，不做任何图像变换，并把哈希、源 key、run ID、清单长度和 mismatch 标记写入对象 metadata。
+7. 条件 PUT 返回 412 时说明 key 已存在；执行 HEAD，同长度且 SHA-256 metadata 一致才标记 `skipped_existing`，否则失败关闭。409 条件请求冲突只重试条件 PUT，不降级成覆盖写。
+8. 新写入成功后执行 `head_object`，核对 Content-Length 和 SHA-256 metadata 后标记 `verified`。
+9. 释放内存，处理下一对象。正常新对象只需要一次目标 HEAD，避免全量执行额外的写前 HEAD。
 
 设置全局内存字节预算和单对象硬上限，避免少量异常大对象在高并发时放大内存。远端约 125 GiB 内存，但初始预算保守设为 4–8 GiB。
 
@@ -76,7 +77,7 @@ r2_url      = {r2_base_url}cut/17798226/13.webp
 
 远端为 32 核、约 125 GiB 内存、预期千兆上下行。任务主要受小对象 HTTP GET、R2 PUT/HEAD 延迟和源站限流影响，不按 CPU 核数直接设置并发。
 
-- canary 从并发 `8` 开始。
+- 首次 10 条 canary 使用并发 `2`，扩大到 1,000 条时使用并发 `8`。
 - 建议阶梯：`8 -> 16 -> 24 -> 32 -> 48 -> 64 -> 96 -> 128`。
 - 每 60 秒或每 5,000 个完成对象评估一次。
 - 当连接重置、429、5xx 和重试率低于 0.5%，p95 延迟稳定，且带宽仍有余量时升一级。
@@ -116,3 +117,6 @@ r2_url      = {r2_base_url}cut/17798226/13.webp
 - 已把零覆盖策略收紧为原子条件 PUT，并覆盖 412 已存在核验、409 重试和冲突失败测试。
 - 已加入运行心跳与周期性计数；可捕获的应用异常会从持久化快照写入失败状态和 JSON 摘要。SIGTERM/SIGKILL 等进程级中断可能保留 `running`，由最后心跳识别并在续跑时恢复。
 - 本地 mock/回归测试、Ruff、Python 编译和 mypy（忽略第三方无类型声明）均作为部署闸门；真实目标只在远端 canary 阶段写入。
+- 真实 canary 已完成 1,000 条、失败 0，认证回读样本的 SHA-256、长度和 WebP 文件头全部一致。
+- 全量初跑发现历史清单长度与当前源对象存在少量稳定分歧；串行重复取样确认源 WebP、ETag、SHA-256 和 body 长度稳定。传输合约已修正为“响应自洽 + SHA/HEAD 验证”，并新增 `source_size_mismatch` 审计字段。
+- 内存预算在取得源 Content-Length 后一次性申请实际长度的两倍，并持续持有到 PUT/HEAD 完成；单对象超预算立即失败，多 worker 长度上浮测试确认无部分配额互锁。
