@@ -110,6 +110,12 @@ python r2_clone_pipeline.py \
 SQLite；可捕获的应用异常会写失败摘要。进程级强制中断可能保留 `running`
 状态，但可由最后心跳识别，续跑仍从已持久化对象恢复。
 
+`r2_clone_finalize.py` 用于全量完成后的独立终审：它要求 run 状态为
+`complete` 且成功对象恰好等于预期行数，导出包含 URL/SHA/状态的最终 Parquet，
+遍历目标 R2 的完整 `cut/` 列表对账对象数与总字节，再认证回读固定样本。
+`r2_clone_finalize_watch.sh` 可以等待正式 runner 的 `full.exit=0` 后自动执行该终审；
+终审不会把图片写入磁盘。
+
 ## 说明
 
 - 产物与运行日志通常是本地运行态文件，不建议提交到仓库。
