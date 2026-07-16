@@ -25,7 +25,8 @@
 source_url = https://pornstar-data.mikolab.bid/cut/17798226/13.webp
 bucket     = pornpics-cropped-v1
 key        = cut/17798226/13.webp
-r2_uri     = s3://pornpics-cropped-v1/cut/17798226/13.webp
+r2_base_url = <canary 从实际 R2 API 寻址解析出的无签名 HTTP base URL>
+r2_url      = {r2_base_url}cut/17798226/13.webp
 ```
 
 ## 目标 URL 与状态记录合约
@@ -39,25 +40,22 @@ r2_uri     = s3://pornpics-cropped-v1/cut/17798226/13.webp
 - `source_base_url`
 - `destination_endpoint`
 - `destination_bucket`
-- `destination_api_base_url`：在 canary 中从 boto3/botocore 实际采用的寻址方式解析并验证，不能假设一定是 path-style
-- `destination_r2_base_uri = s3://{R2_BUCKET}/`
-- `destination_public_base_url`：只有另外提供并验证公开域名时才填写，否则为 `null`
-- 开始/结束时间、并发变化、累计统计和最终状态
+- `r2_base_url`：在 canary 中从 boto3/botocore 实际采用的寻址方式解析并验证，不能假设一定是 path-style
+- 开始/结束时间、最后心跳、并发变化、累计统计和最终状态
 
 每个对象至少记录：
 
 - `post_id`、`image_index`、`image_name`
 - `source_key`、`source_url`
 - `destination_bucket`、`destination_key`
-- `destination_api_url`：记录去掉签名查询参数后的实际 canonical API URL，禁止保存 presigned token
-- `destination_r2_uri = s3://{bucket}/{key}`
-- `destination_public_url`：未配置公开域名时为 `null`
+- `r2_url`：记录去掉签名查询参数后的实际 canonical R2 HTTP URL，禁止保存 presigned token
+- `r2_sha256`：源图片原字节 SHA-256，同时写入目标对象 metadata，供后续去重与完整性核验
 - `expected_bytes`、`downloaded_bytes`、`uploaded_bytes`
-- `sha256`、`content_md5`、R2 `etag`/`version_id`（若返回）
-- `status`：`pending/downloading/uploading/uploaded/verified/skipped_existing/failed`
-- GET/PUT/HEAD 尝试次数、HTTP/S3 状态、错误摘要和各阶段时间
+- `content_md5`、R2 `etag`/`version_id`（若返回）
+- `status`：`verified/skipped_existing/failed`
+- GET/PUT/HEAD 尝试次数、错误摘要和各阶段时间
 
-状态使用本地 SQLite WAL，`destination_bucket + destination_key` 为稳定身份；周期性导出 Parquet/JSONL 摘要。图片本体不写入 SQLite 或磁盘。
+状态使用本地 SQLite WAL，以规范化 `endpoint + account + bucket` 的 SHA-256 `destination_id` 加 `destination_key` 为稳定身份；运行结束写出 JSON 摘要。图片本体不写入 SQLite 或磁盘。
 
 ## 内存流式传输
 
@@ -67,10 +65,10 @@ r2_uri     = s3://pornpics-cropped-v1/cut/17798226/13.webp
 2. HTTP GET 分块读入受限内存缓冲区；不创建图片临时文件。
 3. 校验 HTTP 状态、`image/webp`、RIFF/WEBP 文件头和清单字节数。
 4. 在内存中计算 SHA-256 与 Content-MD5。
-5. 使用 R2 `put_object` 把同一字节串写入相同 key，不做任何图像变换。
-6. 把哈希、源 key 和 run ID 写入对象 metadata。
-7. 对目标执行 `head_object`，核对 key、Content-Length 和 metadata 后标记 `verified`。
-8. 释放内存，处理下一对象。
+5. 使用 `If-None-Match: *` 条件 PUT，把同一字节串写入相同 key，不做任何图像变换，并把哈希、源 key 和 run ID 写入对象 metadata。
+6. 条件 PUT 返回 412 时说明 key 已存在；执行 HEAD，同长度且 SHA-256 metadata 一致才标记 `skipped_existing`，否则失败关闭。409 条件请求冲突只重试条件 PUT，不降级成覆盖写。
+7. 新写入成功后执行 `head_object`，核对 Content-Length 和 SHA-256 metadata 后标记 `verified`。
+8. 释放内存，处理下一对象。正常新对象只需要一次目标 HEAD，避免全量执行额外的写前 HEAD。
 
 设置全局内存字节预算和单对象硬上限，避免少量异常大对象在高并发时放大内存。远端约 125 GiB 内存，但初始预算保守设为 4–8 GiB。
 
@@ -84,14 +82,14 @@ r2_uri     = s3://pornpics-cropped-v1/cut/17798226/13.webp
 - 当连接重置、429、5xx 和重试率低于 0.5%，p95 延迟稳定，且带宽仍有余量时升一级。
 - 当错误率超过 2%、p95 延迟显著恶化或源站连续重置连接时，并发减半并进入冷却期。
 - 初始自动上限为 `128`；没有实测证据不继续提高。
-- GET 与 PUT/HEAD 分别统计，重试采用指数退避和 jitter。
+- GET 与 PUT/HEAD 分别统计，重试采用指数退避和 jitter；p95 延迟超过健康基线 1.5 倍时即使错误率低也降并发。
 
 ## 幂等、冲突与恢复
 
 - 同一 `run_id + destination + key` 已为 `verified` 时直接续跑跳过。
-- 状态不存在但目标 key 已存在时执行 HEAD：metadata 哈希和长度一致才记为 `skipped_existing`。
+- 状态不存在但目标 key 已存在时，条件 PUT 原子拒绝覆盖，再执行 HEAD；metadata 哈希和长度一致才记为 `skipped_existing`。
 - 目标同 key 存在但长度或哈希不一致时失败关闭并进入冲突清单，不静默覆盖。
-- PUT 成功但状态写入前进程崩溃时，恢复流程通过 HEAD + metadata 重新确认，不重复修改 key。
+- PUT 成功但状态写入前进程崩溃时，恢复流程由条件 PUT 的 412 分支通过 HEAD + metadata 重新确认，不重复修改 key。
 - 源对象 404、非 WebP、长度不符或持续连接失败时只记失败，不向目标上传坏对象。
 - 不调用源端或旧桶的 DELETE；目标桶也不做批量清理。
 
@@ -108,4 +106,13 @@ r2_uri     = s3://pornpics-cropped-v1/cut/17798226/13.webp
 
 ## 启动闸门
 
-当前阶段只确认方案并记录计划，不写新桶。开始真实 canary 前必须再次打印脱敏后的目标 bucket、endpoint 摘要、源/目标 key 示例、清单 SHA-256 和计划对象数，确认没有把 `r2_key` 与 `new_r2_key` 混用。
+用户已授权正式执行；真实 canary 启动前仍必须打印脱敏后的目标 bucket、endpoint 摘要、源/目标 key 示例、清单 SHA-256 和计划对象数，确认没有把 `r2_key` 与 `new_r2_key` 混用。
+
+生产入口还必须显式提供并精确匹配：清单 SHA-256、`6,436,400` 行、源 base URL、目标 bucket 和 `--confirm-write`。任何一项不匹配都在创建 R2 客户端前失败。
+
+## 2026-07-16 实施里程碑
+
+- 已完成独立内存流式 R2 克隆 runner、SQLite WAL 断点状态、目标身份锁定、URL/SHA-256 记录和自适应并发控制。
+- 已把零覆盖策略收紧为原子条件 PUT，并覆盖 412 已存在核验、409 重试和冲突失败测试。
+- 已加入运行心跳与周期性计数；可捕获的应用异常会从持久化快照写入失败状态和 JSON 摘要。SIGTERM/SIGKILL 等进程级中断可能保留 `running`，由最后心跳识别并在续跑时恢复。
+- 本地 mock/回归测试、Ruff、Python 编译和 mypy（忽略第三方无类型声明）均作为部署闸门；真实目标只在远端 canary 阶段写入。
