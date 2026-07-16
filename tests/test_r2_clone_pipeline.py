@@ -935,8 +935,10 @@ def test_production_contract_requires_exact_manifest_source_bucket_and_write_gat
 
     validate_production_contract(
         identity=identity,
+        actual_run_id="pornstars-cut-700w-to-pornpics-cropped-v1-20260716-v1",
         actual_source_base_url="https://pornstar-data.mikolab.bid/",
         actual_bucket="pornpics-cropped-v1",
+        expected_run_id="pornstars-cut-700w-to-pornpics-cropped-v1-20260716-v1",
         expected_manifest_sha256="a" * 64,
         expected_manifest_rows=6436400,
         expected_source_base_url="https://pornstar-data.mikolab.bid/",
@@ -947,8 +949,10 @@ def test_production_contract_requires_exact_manifest_source_bucket_and_write_gat
     with pytest.raises(ValueError, match="confirm-write"):
         validate_production_contract(
             identity=identity,
+            actual_run_id="pornstars-cut-700w-to-pornpics-cropped-v1-20260716-v1",
             actual_source_base_url="https://pornstar-data.mikolab.bid/",
             actual_bucket="pornpics-cropped-v1",
+            expected_run_id="pornstars-cut-700w-to-pornpics-cropped-v1-20260716-v1",
             expected_manifest_sha256="a" * 64,
             expected_manifest_rows=6436400,
             expected_source_base_url="https://pornstar-data.mikolab.bid/",
@@ -959,8 +963,10 @@ def test_production_contract_requires_exact_manifest_source_bucket_and_write_gat
     with pytest.raises(ValueError, match="manifest sha256"):
         validate_production_contract(
             identity=identity,
+            actual_run_id="pornstars-cut-700w-to-pornpics-cropped-v1-20260716-v1",
             actual_source_base_url="https://pornstar-data.mikolab.bid/",
             actual_bucket="pornpics-cropped-v1",
+            expected_run_id="pornstars-cut-700w-to-pornpics-cropped-v1-20260716-v1",
             expected_manifest_sha256="b" * 64,
             expected_manifest_rows=6436400,
             expected_source_base_url="https://pornstar-data.mikolab.bid/",
@@ -971,8 +977,24 @@ def test_production_contract_requires_exact_manifest_source_bucket_and_write_gat
     with pytest.raises(ValueError, match="source base"):
         validate_production_contract(
             identity=identity,
+            actual_run_id="pornstars-cut-700w-to-pornpics-cropped-v1-20260716-v1",
             actual_source_base_url="https://wrong.example/",
             actual_bucket="pornpics-cropped-v1",
+            expected_run_id="pornstars-cut-700w-to-pornpics-cropped-v1-20260716-v1",
+            expected_manifest_sha256="a" * 64,
+            expected_manifest_rows=6436400,
+            expected_source_base_url="https://pornstar-data.mikolab.bid/",
+            expected_bucket="pornpics-cropped-v1",
+            confirm_write=True,
+        )
+
+    with pytest.raises(ValueError, match="run ID"):
+        validate_production_contract(
+            identity=identity,
+            actual_run_id="pornostars-cut-700w-to-pornpics-cropped-v1-20260716-v1",
+            actual_source_base_url="https://pornstar-data.mikolab.bid/",
+            actual_bucket="pornpics-cropped-v1",
+            expected_run_id="pornstars-cut-700w-to-pornpics-cropped-v1-20260716-v1",
             expected_manifest_sha256="a" * 64,
             expected_manifest_rows=6436400,
             expected_source_base_url="https://pornstar-data.mikolab.bid/",

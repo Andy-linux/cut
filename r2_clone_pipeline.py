@@ -1383,8 +1383,10 @@ def manifest_identity(manifest_path: Path) -> dict[str, Any]:
 def validate_production_contract(
     *,
     identity: Mapping[str, Any],
+    actual_run_id: str,
     actual_source_base_url: str,
     actual_bucket: str,
+    expected_run_id: str,
     expected_manifest_sha256: str,
     expected_manifest_rows: int,
     expected_source_base_url: str,
@@ -1393,6 +1395,8 @@ def validate_production_contract(
 ) -> None:
     if not confirm_write:
         raise ValueError("production upload requires --confirm-write")
+    if actual_run_id != expected_run_id:
+        raise ValueError("run ID does not match independent confirmation")
     if str(identity.get("sha256", "")) != expected_manifest_sha256:
         raise ValueError("manifest sha256 does not match independent confirmation")
     if int(identity.get("rows", -1)) != int(expected_manifest_rows):
@@ -1433,6 +1437,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--env-file", type=Path, required=True)
     parser.add_argument("--state-db", type=Path, required=True)
     parser.add_argument("--run-id", required=True)
+    parser.add_argument("--expected-run-id")
     parser.add_argument("--expected-bucket", required=True)
     parser.add_argument("--expected-manifest-sha256")
     parser.add_argument("--expected-manifest-rows", type=int)
@@ -1503,6 +1508,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     missing_confirmations = [
         name
         for name, value in (
+            ("--expected-run-id", args.expected_run_id),
             ("--expected-manifest-sha256", args.expected_manifest_sha256),
             ("--expected-manifest-rows", args.expected_manifest_rows),
             ("--expected-source-base-url", args.expected_source_base_url),
@@ -1516,8 +1522,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         )
     validate_production_contract(
         identity=identity,
+        actual_run_id=args.run_id,
         actual_source_base_url=plan["source_base_url"],
         actual_bucket=credentials.bucket,
+        expected_run_id=str(args.expected_run_id),
         expected_manifest_sha256=str(args.expected_manifest_sha256),
         expected_manifest_rows=int(args.expected_manifest_rows),
         expected_source_base_url=str(args.expected_source_base_url),
