@@ -53,7 +53,6 @@ except ModuleNotFoundError:
         infer_post_policy,
     )
 
-
 TRUE_VALUES = {"1", "t", "true", "y", "yes"}
 FALSE_VALUES = {"0", "f", "false", "n", "no"}
 ENV_PATH_CANDIDATES = (
@@ -69,10 +68,9 @@ REQUIRED_R2_ENV_KEYS = (
 )
 R2_KEY_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._=-]*$")
 CUT_700W_POLICY_PRESET = "cut_700w"
-RUN_FINGERPRINT_VERSION = "post_crop_run_v1"
+RUN_FINGERPRINT_VERSION = "post_crop_run_v2"
 OUTPUT_WEBP_QUALITY = 90
 OUTPUT_WEBP_METHOD = 0
-
 
 def load_env_file() -> Optional[Path]:
     """按优先级加载环境变量文件。"""
@@ -82,7 +80,6 @@ def load_env_file() -> Optional[Path]:
             return env_path
     load_dotenv(override=False)
     return None
-
 
 def get_env_str(name: str, default: Optional[str] = None) -> Optional[str]:
     """读取环境变量字符串，空字符串视为未设置。"""
@@ -94,7 +91,6 @@ def get_env_str(name: str, default: Optional[str] = None) -> Optional[str]:
         return default
     return stripped
 
-
 def get_env_int(name: str, default: int) -> int:
     """读取环境变量整数。"""
     value = get_env_str(name)
@@ -105,7 +101,6 @@ def get_env_int(name: str, default: int) -> int:
     except ValueError as exc:
         raise ValueError(f"环境变量 {name} 必须是整数，当前值: {value}") from exc
 
-
 def get_env_float(name: str, default: float) -> float:
     """读取环境变量浮点数。"""
     value = get_env_str(name)
@@ -115,7 +110,6 @@ def get_env_float(name: str, default: float) -> float:
         return float(value)
     except ValueError as exc:
         raise ValueError(f"环境变量 {name} 必须是浮点数，当前值: {value}") from exc
-
 
 @dataclass
 class DetectionRow:
@@ -128,6 +122,48 @@ class DetectionRow:
     valid: bool = True
     error: Optional[str] = None
 
+@dataclass(frozen=True)
+class ImageRoute:
+    """一张 canonical 图片的实际下载路由。"""
+
+    post_id: str
+    image_index: int
+    image_name: str
+    source_url: Optional[str]
+    source_location: Optional[str]
+    source_status: str
+    source_is_valid: bool
+    source_http_status: Optional[int]
+
+    @property
+    def is_available(self) -> bool:
+        """实际 URL 是否为已确认 HTTP 200。"""
+        return (
+            bool(self.source_url)
+            and self.source_url.startswith("https://")
+            and self.source_status == "http_200"
+            and self.source_is_valid
+            and self.source_http_status == 200
+        )
+
+@dataclass(frozen=True)
+class PostImageRoutes:
+    """一个 post 的全部 canonical 图片路由。"""
+
+    post_id: str
+    images: Tuple[ImageRoute, ...]
+
+    @property
+    def missing_indices(self) -> Tuple[int, ...]:
+        """返回没有已确认实际 URL 的原始图片索引。"""
+        return tuple(
+            image.image_index for image in self.images if not image.is_available
+        )
+
+    @property
+    def is_complete(self) -> bool:
+        """是否每张 canonical 图片都有实际 HTTP 200 URL。"""
+        return bool(self.images) and not self.missing_indices
 
 class JsonlAppendLogger:
     """线程安全的惰性持久 JSONL writer。"""
@@ -162,7 +198,6 @@ class JsonlAppendLogger:
             self._fp = None
             self._pending_flush = 0
 
-
 class ThreadSafeStats:
     """线程安全全局统计。"""
 
@@ -188,17 +223,14 @@ class ThreadSafeStats:
         with self._lock:
             return self.posts, self.uploaded, self.failed, self.skipped
 
-
 class _ExecutorShuttingDown(Exception):
     """内部控制流：执行器正在关闭，提前终止当前 post 处理。"""
-
 
 def _is_executor_shutdown_error(exc: BaseException) -> bool:
     """判断是否为执行器关闭导致的提交失败。"""
     if not isinstance(exc, RuntimeError):
         return False
     return "cannot schedule new futures after shutdown" in str(exc).lower()
-
 
 def preflight_exception_cleanup() -> None:
     """主循环前做一次异常态清理，兼容复用解释器场景。"""
@@ -228,7 +260,6 @@ def preflight_exception_cleanup() -> None:
         )
     else:
         logging.debug("预清理: 未发现活跃子进程")
-
 
 def parse_args() -> argparse.Namespace:
     """解析命令行参数。"""
@@ -283,6 +314,11 @@ def parse_args() -> argparse.Namespace:
         "--csv-path",
         default=get_env_str("POST_CROP_CSV_PATH"),
         help="检测 CSV 路径",
+    )
+    parser.add_argument(
+        "--image-routes-parquet",
+        default=get_env_str("POST_CROP_IMAGE_ROUTES_PARQUET"),
+        help="逐图实际 R2 URL 路由 Parquet；设置后优先于 legacy metadata/URL 模板",
     )
     parser.add_argument(
         "--metadata-parquet",
@@ -471,11 +507,7 @@ def parse_args() -> argparse.Namespace:
     if args.force and args.adopt_legacy_state:
         parser.error("--force 与 --adopt-legacy-state 不能同时使用")
 
-    required_values = {
-        "csv_path": "POST_CROP_CSV_PATH",
-        "metadata_parquet": "POST_CROP_METADATA_PARQUET",
-        "base_url_template": "POST_CROP_DOWNLOAD_URL_TEMPLATE(或 POST_CROP_BASE_URL_TEMPLATE)",
-    }
+    required_values = {"csv_path": "POST_CROP_CSV_PATH"}
     missing_required = [
         env_name
         for attr, env_name in required_values.items()
@@ -485,6 +517,19 @@ def parse_args() -> argparse.Namespace:
         parser.error(
             "缺少必要配置，请通过参数或 env 文件提供: " + ", ".join(missing_required)
         )
+    if not args.image_routes_parquet:
+        missing_legacy_source = []
+        if not args.metadata_parquet:
+            missing_legacy_source.append("POST_CROP_METADATA_PARQUET")
+        if not args.base_url_template:
+            missing_legacy_source.append(
+                "POST_CROP_DOWNLOAD_URL_TEMPLATE(或 POST_CROP_BASE_URL_TEMPLATE)"
+            )
+        if missing_legacy_source:
+            parser.error(
+                "未提供 POST_CROP_IMAGE_ROUTES_PARQUET，legacy 模式缺少: "
+                + ", ".join(missing_legacy_source)
+            )
 
     if not args.dry_run:
         if not args.run_id:
@@ -525,7 +570,6 @@ def parse_args() -> argparse.Namespace:
     setattr(args, "_loaded_env_path", str(loaded_env_path) if loaded_env_path else "")
     return args
 
-
 def parse_bool(value: object) -> bool:
     """严格解析布尔值，未知文本不得静默降级为 False。"""
     if isinstance(value, bool):
@@ -536,7 +580,6 @@ def parse_bool(value: object) -> bool:
     if text in FALSE_VALUES:
         return False
     raise ValueError(f"无法解析布尔值: {value!r}")
-
 
 def parse_custom_id(custom_id: str) -> Optional[Tuple[str, int]]:
     """解析 custom_id 为 (post_id, image_index)。"""
@@ -550,7 +593,6 @@ def parse_custom_id(custom_id: str) -> Optional[Tuple[str, int]]:
     except ValueError:
         return None
     return post_id, image_index
-
 
 def parse_bboxes(raw_value: object) -> List[BBoxNorm]:
     """严格解析 bbox 列表；只有显式空列表表示无框。"""
@@ -598,7 +640,6 @@ def parse_bboxes(raw_value: object) -> List[BBoxNorm]:
 
     return bboxes
 
-
 def find_first_column(columns: List[str], candidates: List[str]) -> Optional[str]:
     """从候选列名中找到第一个存在列。"""
     lower_map = {c.lower(): c for c in columns}
@@ -607,7 +648,6 @@ def find_first_column(columns: List[str], candidates: List[str]) -> Optional[str
         if found:
             return found
     return None
-
 
 def load_detection_samples(
     csv_path: str, post_filter: Optional[Set[str]] = None
@@ -672,7 +712,6 @@ def load_detection_samples(
         )
     return result
 
-
 def load_download_counts(parquet_path: str) -> Dict[str, int]:
     """从 parquet 读取 post 的 downloaded_count。"""
     try:
@@ -712,18 +751,166 @@ def load_download_counts(parquet_path: str) -> Dict[str, int]:
         counts[post_id] = count
     return counts
 
-
 def build_url(base_url_template: str, post_id: str, image_index: int) -> str:
     """构建图片 URL。"""
     return base_url_template.format(post_id=post_id, image_index=image_index)
 
+def _route_post_sort_key(post_id: str) -> int:
+    """把规范 MediaPics post_id 转成数值排序键。"""
+    if not post_id.isdigit():
+        raise ValueError(f"路由清单 post_id 必须是纯数字: {post_id!r}")
+    return int(post_id)
+
+def iter_post_image_routes(
+    parquet_path: str,
+    post_filter: Optional[Set[str]] = None,
+    batch_size: int = 65536,
+) -> Iterator[PostImageRoutes]:
+    """流式读取已按 `(post_id,image_index)` 排序的逐图路由清单。
+
+    Args:
+        parquet_path: `prepare_post_crop_routes.py` 生成的路由 Parquet
+        post_filter: 可选的 post 白名单
+        batch_size: PyArrow 单批行数
+
+    Yields:
+        每个 post 的完整 canonical 图片路由
+    """
+    try:
+        import pyarrow.parquet as pq
+    except Exception as exc:
+        raise RuntimeError(f"读取路由 parquet 需要 pyarrow: {exc}") from exc
+
+    required_columns = [
+        "post_id",
+        "image_index",
+        "image_name",
+        "source_url",
+        "source_location",
+        "source_status",
+        "source_is_valid",
+        "source_http_status",
+    ]
+    parquet_file = pq.ParquetFile(parquet_path)
+    missing_columns = [
+        column for column in required_columns if column not in parquet_file.schema.names
+    ]
+    if missing_columns:
+        raise ValueError("路由 parquet 缺少列: " + ", ".join(missing_columns))
+
+    current_post_id: Optional[str] = None
+    current_post_key: Optional[int] = None
+    current_images: List[ImageRoute] = []
+    previous_image_index: Optional[int] = None
+
+    for batch in parquet_file.iter_batches(
+        batch_size=max(1, int(batch_size)), columns=required_columns
+    ):
+        for row in batch.to_pylist():
+            raw_post_id = row.get("post_id")
+            raw_image_index = row.get("image_index")
+            if raw_post_id is None or raw_image_index is None:
+                raise ValueError("路由清单存在空 post_id 或 image_index")
+            post_id = str(raw_post_id).strip()
+            image_index = int(raw_image_index)
+            if image_index < 0:
+                raise ValueError(
+                    f"路由清单 image_index 不能为负数: {post_id}/{image_index}"
+                )
+            post_key = _route_post_sort_key(post_id)
+
+            if current_post_id is None:
+                current_post_id = post_id
+                current_post_key = post_key
+            elif post_id != current_post_id:
+                assert current_post_key is not None
+                if post_key <= current_post_key:
+                    raise ValueError(
+                        "路由清单未按数值 post_id 排序: "
+                        f"{current_post_id!r} -> {post_id!r}"
+                    )
+                if post_filter is None or current_post_id in post_filter:
+                    yield PostImageRoutes(
+                        post_id=current_post_id, images=tuple(current_images)
+                    )
+                current_post_id = post_id
+                current_post_key = post_key
+                current_images = []
+                previous_image_index = None
+
+            if previous_image_index is not None:
+                if image_index == previous_image_index:
+                    raise ValueError(
+                        "路由清单存在重复 (post_id,image_index): "
+                        f"{post_id}/{image_index}"
+                    )
+                if image_index < previous_image_index:
+                    raise ValueError(
+                        "路由清单未按 image_index 排序: "
+                        f"{post_id}/{previous_image_index} -> {image_index}"
+                    )
+            source_url_value = row.get("source_url")
+            source_http_status_value = row.get("source_http_status")
+            image_name_value = row.get("image_name")
+            route = ImageRoute(
+                post_id=post_id,
+                image_index=image_index,
+                image_name=(
+                    str(image_name_value).strip()
+                    if image_name_value is not None
+                    and str(image_name_value).strip()
+                    else f"{image_index}.webp"
+                ),
+                source_url=(
+                    str(source_url_value).strip()
+                    if source_url_value is not None
+                    and str(source_url_value).strip()
+                    else None
+                ),
+                source_location=(
+                    str(row["source_location"]).strip()
+                    if row.get("source_location") is not None
+                    else None
+                ),
+                source_status=str(row.get("source_status") or "").strip(),
+                source_is_valid=row.get("source_is_valid") is True,
+                source_http_status=(
+                    int(source_http_status_value)
+                    if source_http_status_value is not None
+                    else None
+                ),
+            )
+            if route.source_url is not None and not route.is_available:
+                raise ValueError(
+                    "路由清单包含未经确认 HTTP 200 的实际 URL: "
+                    f"{post_id}/{image_index} {route.source_url}"
+                )
+            current_images.append(route)
+            previous_image_index = image_index
+
+    if current_post_id is not None and (
+        post_filter is None or current_post_id in post_filter
+    ):
+        yield PostImageRoutes(post_id=current_post_id, images=tuple(current_images))
+
+def find_missing_route_posts(
+    parquet_path: str, expected_post_ids: Set[str], batch_size: int = 65536
+) -> Set[str]:
+    """完整扫描并校验路由清单，返回没有覆盖的候选 post。"""
+    remaining = set(expected_post_ids)
+    if not remaining:
+        return remaining
+    for post_routes in iter_post_image_routes(
+        parquet_path, post_filter=remaining, batch_size=batch_size
+    ):
+        remaining.discard(post_routes.post_id)
+    return remaining
 
 def backoff_sleep(base: float, attempt: int, jitter: float = 0.2) -> None:
     """指数退避等待。"""
     delay = max(0.0, base) * (2**attempt) + random.uniform(0.0, max(0.0, jitter))
     if delay > 0.0:
         time.sleep(delay)
-
 
 class DownloadClient:
     """基于 requests.Session 的长连接下载客户端。"""
@@ -784,11 +971,9 @@ class DownloadClient:
                     backoff_sleep(self.retry_base, attempt)
         return None, last_error
 
-
 def now_iso() -> str:
     """返回 ISO 时间戳（UTC）。"""
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-
 
 def build_destination_id(endpoint: str, bucket: str) -> str:
     """基于非敏感 R2 目标信息生成稳定身份。"""
@@ -799,13 +984,13 @@ def build_destination_id(endpoint: str, bucket: str) -> str:
     raw = f"{normalized_endpoint}\n{normalized_bucket}".encode("utf-8")
     return "r2:" + hashlib.sha256(raw).hexdigest()
 
-
 def build_run_fingerprint(
     run_id: str,
     csv_path: str,
-    metadata_parquet: str,
-    base_url_template: str,
+    metadata_parquet: Optional[str],
+    base_url_template: Optional[str],
     policy_preset: str,
+    image_routes_parquet: Optional[str] = None,
 ) -> str:
     """绑定批次输入与输出策略，防止同目标跨批次误用成功状态。"""
 
@@ -823,12 +1008,25 @@ def build_run_fingerprint(
         raise ValueError("run_id 不能为空")
 
     cfg = CropConfig()
+    if image_routes_parquet:
+        source_identity: Dict[str, Any] = {
+            "mode": "explicit_image_routes",
+            "image_routes_parquet": file_identity(image_routes_parquet),
+        }
+    else:
+        if not metadata_parquet or not base_url_template:
+            raise ValueError("legacy 模式必须同时提供 metadata parquet 和 URL 模板")
+        source_identity = {
+            "mode": "legacy_url_template",
+            "metadata_parquet": file_identity(metadata_parquet),
+            "base_url_template": base_url_template,
+        }
+
     payload = {
         "version": RUN_FINGERPRINT_VERSION,
         "run_id": normalized_run_id,
         "detection_csv": file_identity(csv_path),
-        "metadata_parquet": file_identity(metadata_parquet),
-        "base_url_template": base_url_template,
+        "source": source_identity,
         "policy_preset": policy_preset,
         "crop_caps": {
             "top": cfg.max_cut_top_ratio,
@@ -847,7 +1045,6 @@ def build_run_fingerprint(
         payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
     ).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
-
 
 def validate_r2_prefix(prefix: str) -> str:
     """校验 R2 前缀，避免静默归一化导致写入意外路径。"""
@@ -872,7 +1069,6 @@ def validate_r2_prefix(prefix: str) -> str:
         )
     return prefix
 
-
 def build_r2_key(prefix: str, post_id: str, image_index: int) -> str:
     """按固定合约生成 `{prefix}/{post_id}/{image_index}.webp`。"""
     safe_prefix = validate_r2_prefix(prefix)
@@ -886,7 +1082,6 @@ def build_r2_key(prefix: str, post_id: str, image_index: int) -> str:
     if isinstance(image_index, bool) or not isinstance(image_index, int) or image_index < 0:
         raise ValueError(f"image_index 必须是非负整数: {image_index!r}")
     return f"{safe_prefix}/{post_id}/{image_index}.webp"
-
 
 def validate_destination_confirmation(
     actual_bucket: str,
@@ -912,7 +1107,6 @@ def validate_destination_confirmation(
             f"actual={safe_actual_prefix!r}, expected={safe_expected_prefix!r}"
         )
 
-
 def validate_endpoint_confirmation(
     actual_endpoint: str, expected_endpoint: str
 ) -> None:
@@ -927,14 +1121,12 @@ def validate_endpoint_confirmation(
             f"actual={normalized_actual!r}, expected={normalized_expected!r}"
         )
 
-
 def make_state_token(
     destination_id: str, run_fingerprint: str, upload_key: str
 ) -> bytes:
     """构建绑定目标、批次和 key 的紧凑状态摘要。"""
     raw = f"{destination_id}\n{run_fingerprint}\n{upload_key}".encode("utf-8")
     return hashlib.blake2b(raw, digest_size=16).digest()
-
 
 def load_uploaded_state(
     state_file: str,
@@ -1014,7 +1206,6 @@ def load_uploaded_state(
             legacy_count,
         )
     return uploaded
-
 
 class R2UploadClient:
     """R2 上传客户端。"""
@@ -1125,13 +1316,11 @@ class R2UploadClient:
 
         return False, key, "上传器未初始化"
 
-
 def read_oriented_image_size(image_bytes: bytes) -> Tuple[int, int]:
     """读取应用 EXIF 方向后的图片尺寸，保持规划与实际编码一致。"""
     with Image.open(io.BytesIO(image_bytes)) as image:
         oriented = ImageOps.exif_transpose(image)
         return oriented.size
-
 
 def missing_required_sample_indices(
     required_indices: Iterable[int], image_bytes_map: Dict[int, bytes]
@@ -1139,7 +1328,6 @@ def missing_required_sample_indices(
     """返回下载且解码后仍不可用的必需策略样本序号。"""
     available = set(image_bytes_map)
     return sorted(set(required_indices) - available)
-
 
 def build_sample_detections(
     post_id: str,
@@ -1174,7 +1362,6 @@ def build_sample_detections(
             )
         )
     return samples
-
 
 def crop_encode_worker(task: Dict[str, Any]) -> Dict[str, Any]:
     """进程池 worker：按计划裁切并编码输出。"""
@@ -1225,13 +1412,11 @@ def crop_encode_worker(task: Dict[str, Any]) -> Dict[str, Any]:
     except Exception as exc:
         return {"ok": False, "payload": None, "applied": False, "error": str(exc)}
 
-
 def allocate_per_post_inflight(global_limit: int, post_workers: int) -> int:
     """把阶段全局在途上限均摊为每个 post 的局部窗口。"""
     safe_global_limit = max(1, int(global_limit))
     safe_post_workers = max(1, int(post_workers))
     return max(1, safe_global_limit // safe_post_workers)
-
 
 def cap_post_workers_for_global_limits(
     requested_post_workers: int, *global_limits: int
@@ -1240,7 +1425,6 @@ def cap_post_workers_for_global_limits(
     safe_requested = max(1, int(requested_post_workers))
     safe_limits = [max(1, int(limit)) for limit in global_limits]
     return min([safe_requested, *safe_limits])
-
 
 def iter_bounded_futures(
     executor: ThreadPoolExecutor,
@@ -1271,7 +1455,6 @@ def iter_bounded_futures(
         for future in done:
             yield future
 
-
 def cancel_and_drain_future_maps(
     *future_maps: Dict[Future, Any],
 ) -> None:
@@ -1285,7 +1468,6 @@ def cancel_and_drain_future_maps(
         wait(list(futures))
     for future_map in future_maps:
         future_map.clear()
-
 
 def process_posts(args: argparse.Namespace) -> int:
     """执行主处理流程，返回 0=成功、1=预检失败、2=存在图片失败。"""
@@ -1302,12 +1484,23 @@ def process_posts(args: argparse.Namespace) -> int:
         args.force,
         int(args.max_posts),
     )
+    image_routes_parquet = (
+        str(getattr(args, "image_routes_parquet", "") or "").strip() or None
+    )
+    metadata_parquet = (
+        str(getattr(args, "metadata_parquet", "") or "").strip() or None
+    )
+    base_url_template = (
+        str(getattr(args, "base_url_template", "") or "").strip() or None
+    )
     logging.debug(
-        "配置细节: post_filters=%d csv=%s metadata=%s url_template=%s retries(d/u)=%d/%d",
+        "配置细节: post_filters=%d csv=%s routes=%s metadata=%s "
+        "url_template=%s retries(d/u)=%d/%d",
         len(args.post_id),
         args.csv_path,
-        args.metadata_parquet,
-        args.base_url_template,
+        image_routes_parquet,
+        metadata_parquet,
+        base_url_template,
         int(args.download_retries),
         int(args.upload_retries),
     )
@@ -1329,14 +1522,6 @@ def process_posts(args: argparse.Namespace) -> int:
         logging.warning("未读取到有效检测行，退出")
         return 1
 
-    logging.info("加载 metadata parquet: %s", args.metadata_parquet)
-    try:
-        download_counts = load_download_counts(args.metadata_parquet)
-    except Exception as exc:
-        logging.error("读取 metadata parquet 失败: %s", exc)
-        return 1
-    logging.info("metadata 加载完成: post=%d", len(download_counts))
-
     candidate_posts = sorted(detections.keys())
     if args.max_posts > 0:
         candidate_posts = candidate_posts[: args.max_posts]
@@ -1344,14 +1529,50 @@ def process_posts(args: argparse.Namespace) -> int:
         logging.warning("没有可处理的 post")
         return 1
 
+    legacy_download_counts: Optional[Dict[str, int]] = None
+    if image_routes_parquet:
+        logging.info("预检逐图 R2 路由覆盖: %s", image_routes_parquet)
+        try:
+            missing_route_posts = find_missing_route_posts(
+                image_routes_parquet, set(candidate_posts)
+            )
+        except Exception as exc:
+            logging.error("读取逐图 R2 路由失败: %s", exc)
+            return 1
+        if missing_route_posts:
+            examples = sorted(missing_route_posts)[:20]
+            logging.error(
+                "逐图 R2 路由未覆盖 %d 个检测 post，未启动任何下载或上传；示例=%s",
+                len(missing_route_posts),
+                examples,
+            )
+            return 1
+        logging.info(
+            "逐图 R2 路由覆盖预检通过: candidate_post=%d", len(candidate_posts)
+        )
+    else:
+        if not metadata_parquet or not base_url_template:
+            logging.error(
+                "未提供逐图 R2 路由，legacy 模式缺少 metadata 或 URL 模板"
+            )
+            return 1
+        logging.info("加载 metadata parquet: %s", metadata_parquet)
+        try:
+            legacy_download_counts = load_download_counts(metadata_parquet)
+        except Exception as exc:
+            logging.error("读取 metadata parquet 失败: %s", exc)
+            return 1
+        logging.info("metadata 加载完成: post=%d", len(legacy_download_counts))
+
     run_id = str(args.run_id or "dry-run").strip()
     try:
         run_fingerprint = build_run_fingerprint(
             run_id,
             args.csv_path,
-            args.metadata_parquet,
-            args.base_url_template,
+            metadata_parquet,
+            base_url_template,
             args.policy_preset,
+            image_routes_parquet=image_routes_parquet,
         )
     except (OSError, ValueError) as exc:
         logging.error("构建批次指纹失败: %s", exc)
@@ -1473,10 +1694,46 @@ def process_posts(args: argparse.Namespace) -> int:
     stats = ThreadSafeStats()
     shutdown_event = threading.Event()
 
+    def iter_legacy_post_routes() -> Iterator[PostImageRoutes]:
+        """把旧 metadata + URL 模板转换为统一的显式路由对象。"""
+        assert legacy_download_counts is not None
+        assert base_url_template is not None
+        for legacy_post_id in candidate_posts:
+            image_count = legacy_download_counts.get(legacy_post_id)
+            if image_count is None or image_count <= 0:
+                yield PostImageRoutes(post_id=legacy_post_id, images=())
+                continue
+            yield PostImageRoutes(
+                post_id=legacy_post_id,
+                images=tuple(
+                    ImageRoute(
+                        post_id=legacy_post_id,
+                        image_index=image_index,
+                        image_name=f"{image_index}.webp",
+                        source_url=build_url(
+                            base_url_template, legacy_post_id, image_index
+                        ),
+                        source_location="legacy_url_template",
+                        source_status="http_200",
+                        source_is_valid=True,
+                        source_http_status=200,
+                    )
+                    for image_index in range(image_count)
+                ),
+            )
+
+    if image_routes_parquet:
+        candidate_route_items: Iterable[PostImageRoutes] = iter_post_image_routes(
+            image_routes_parquet, set(candidate_posts)
+        )
+    else:
+        candidate_route_items = iter_legacy_post_routes()
+
     logging.info("计划处理 post 数量: %d", len(candidate_posts))
 
-    def process_single_post(post_id: str) -> None:
+    def process_single_post(post_routes: PostImageRoutes) -> None:
         """处理单个 post（在共享执行器上并发执行）。"""
+        post_id = post_routes.post_id
         assert download_executor is not None
         assert upload_executor is not None
         download_executor_local = download_executor
@@ -1496,9 +1753,13 @@ def process_posts(args: argparse.Namespace) -> int:
                 logging.debug("post=%s 检测到清理信号，跳过", post_id)
                 return
 
-            image_count = download_counts.get(post_id)
-            if image_count is None or image_count <= 0:
-                error_text = "metadata 缺失 downloaded_count 或 downloaded_count<=0"
+            image_count = len(post_routes.images)
+            if image_count <= 0:
+                error_text = (
+                    "逐图路由没有图片"
+                    if image_routes_parquet
+                    else "metadata 缺失 downloaded_count 或 downloaded_count<=0"
+                )
                 logging.warning("跳过 post=%s: %s", post_id, error_text)
                 failed_logger.append(
                     {
@@ -1506,12 +1767,49 @@ def process_posts(args: argparse.Namespace) -> int:
                         "post_id": post_id,
                         "image_index": None,
                         "image_id": None,
-                        "stage": "metadata",
+                        "stage": "image_routes" if image_routes_parquet else "metadata",
                         "error": error_text,
                     }
                 )
                 local_failed += 1
                 return
+            if not post_routes.is_complete:
+                missing_indices = list(post_routes.missing_indices)
+                error_text = (
+                    "逐图路由存在无 HTTP 200 实际 URL 的图片，post 本轮零上传: "
+                    f"missing_indices={missing_indices}"
+                )
+                logging.error("post=%s %s", post_id, error_text)
+                failed_logger.append(
+                    {
+                        "time": now_iso(),
+                        "post_id": post_id,
+                        "image_index": None,
+                        "image_id": None,
+                        "stage": "image_routes",
+                        "error": error_text,
+                    }
+                )
+                crop_logger.append(
+                    {
+                        "time": now_iso(),
+                        "post_id": post_id,
+                        "image_index": None,
+                        "image_id": None,
+                        "applied": False,
+                        "steps": [],
+                        "crop_rect_norm": None,
+                        "reason": error_text,
+                        "score": 0.0,
+                        "confidence": "low",
+                        "upload_key": None,
+                    }
+                )
+                local_failed = max(local_failed, image_count)
+                return
+            route_by_index = {
+                image.image_index: image for image in post_routes.images
+            }
 
             sample_rows = detections.get(post_id, {})
             invalid_sample_rows = [
@@ -1556,7 +1854,7 @@ def process_posts(args: argparse.Namespace) -> int:
                 )
                 return
 
-            all_indices = list(range(image_count))
+            all_indices = list(route_by_index)
             for idx in all_indices:
                 upload_key = uploader.make_key(post_id, idx)
                 token = make_state_token(
@@ -1596,6 +1894,27 @@ def process_posts(args: argparse.Namespace) -> int:
                 row = sample_rows.get(idx)
                 if row is not None and row.has_watermark and row.bboxes:
                     sample_required_indices.append(idx)
+            missing_sample_routes = [
+                idx for idx in sample_required_indices if idx not in route_by_index
+            ]
+            if missing_sample_routes:
+                error_text = (
+                    "水印检测样本在逐图路由中不存在，post 本轮零上传: "
+                    f"missing_indices={missing_sample_routes}"
+                )
+                logging.error("post=%s %s", post_id, error_text)
+                failed_logger.append(
+                    {
+                        "time": now_iso(),
+                        "post_id": post_id,
+                        "image_index": None,
+                        "image_id": None,
+                        "stage": "image_routes",
+                        "error": error_text,
+                    }
+                )
+                local_failed = max(local_failed, image_count)
+                return
 
             download_indices = sorted(
                 set(pending_indices).union(set(sample_required_indices))
@@ -1630,7 +1949,9 @@ def process_posts(args: argparse.Namespace) -> int:
                     except StopIteration:
                         break
 
-                    url = build_url(args.base_url_template, post_id, idx)
+                    source_url = route_by_index[idx].source_url
+                    assert source_url is not None
+                    url = source_url
                     if shutdown_event.is_set():
                         raise _ExecutorShuttingDown("下载执行器正在回收")
                     try:
@@ -1651,7 +1972,9 @@ def process_posts(args: argparse.Namespace) -> int:
                 )
                 for future in done:
                     idx = pending_downloads.pop(future)
-                    url = build_url(args.base_url_template, post_id, idx)
+                    source_url = route_by_index[idx].source_url
+                    assert source_url is not None
+                    url = source_url
                     try:
                         payload, download_error = future.result()
                     except Exception as exc:
@@ -2124,7 +2447,7 @@ def process_posts(args: argparse.Namespace) -> int:
         for post_future in iter_bounded_futures(
             post_executor,
             process_single_post,
-            candidate_posts,
+            candidate_route_items,
             max_inflight=post_max_inflight,
         ):
             post_future.result()
@@ -2175,12 +2498,10 @@ def process_posts(args: argparse.Namespace) -> int:
     )
     return 2 if total_failed > 0 else 0
 
-
 def main() -> None:
     """程序入口。"""
     args = parse_args()
     raise SystemExit(process_posts(args))
-
 
 if __name__ == "__main__":
     main()
