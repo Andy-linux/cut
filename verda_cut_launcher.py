@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sys
 from collections.abc import Mapping, Set
+from io import StringIO
 from pathlib import Path
 from typing import Callable
 
@@ -21,7 +22,16 @@ ExecFunction = Callable[[str, list[str], dict[str, str]], None]
 
 def load_required_environment(path: Path, required_keys: Set[str]) -> dict[str, str]:
     """Load only the requested non-empty dotenv values from a mixed-format file."""
-    parsed = dotenv_values(path)
+    selected_lines: list[str] = []
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
+        stripped = line.strip()
+        if any(
+            stripped.startswith(f"{key}=")
+            or stripped.startswith(f"export {key}=")
+            for key in required_keys
+        ):
+            selected_lines.append(stripped)
+    parsed = dotenv_values(stream=StringIO("\n".join(selected_lines)))
     missing = sorted(key for key in required_keys if not parsed.get(key))
     if missing:
         raise ValueError(f"missing required environment values: {', '.join(missing)}")

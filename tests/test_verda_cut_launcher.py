@@ -9,7 +9,9 @@ from verda_cut_launcher import (
 )
 
 
-def test_load_required_environment_ignores_human_readable_labels(tmp_path: Path) -> None:
+def test_load_required_environment_ignores_human_readable_labels(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
     env_path = tmp_path / "mixed.env"
     env_path.write_text(
         "token: human-readable-token\n"
@@ -41,6 +43,7 @@ def test_load_required_environment_ignores_human_readable_labels(tmp_path: Path)
         "R2_BUCKET": "target-bucket",
         "R2_ENDPOINT": "https://endpoint.example",
     }
+    assert not caplog.records
 
 
 def test_load_required_environment_rejects_missing_value(tmp_path: Path) -> None:
