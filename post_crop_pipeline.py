@@ -1574,6 +1574,13 @@ def cap_post_workers_for_global_limits(
     safe_limits = [max(1, int(limit)) for limit in global_limits]
     return min([safe_requested, *safe_limits])
 
+def make_process_executor(max_workers: int) -> ProcessPoolExecutor:
+    """使用 spawn 创建裁切进程，避免多线程进程内 fork 死锁。"""
+    return ProcessPoolExecutor(
+        max_workers=max(1, int(max_workers)),
+        mp_context=multiprocessing.get_context("spawn"),
+    )
+
 def iter_bounded_futures(
     executor: ThreadPoolExecutor,
     function: Callable[[Any], Any],
@@ -2651,7 +2658,7 @@ def process_posts(args: argparse.Namespace) -> int:
         download_executor = ThreadPoolExecutor(max_workers=download_workers)
         upload_executor = ThreadPoolExecutor(max_workers=upload_workers)
         process_executor = (
-            ProcessPoolExecutor(max_workers=process_workers)
+            make_process_executor(process_workers)
             if not args.dry_run
             else None
         )
