@@ -1,4 +1,5 @@
 import csv
+import hashlib
 import io
 import json
 import logging
@@ -26,9 +27,11 @@ from post_crop_pipeline import (
     crop_encode_worker,
     find_missing_route_posts,
     iter_post_image_routes,
+    load_completed_output_tokens,
     load_detection_samples,
     load_download_counts,
     load_uploaded_state,
+    make_completed_output_token,
     make_state_token,
     missing_required_sample_indices,
     iter_bounded_futures,
@@ -375,6 +378,100 @@ def _write_detection_csv(path, rows) -> None:
 
 def _write_image_routes(path, rows) -> None:
     pd.DataFrame(rows).to_parquet(path, index=False)
+
+
+def _write_completed_manifest(path, rows) -> tuple[str, int]:
+    pd.DataFrame(rows).to_parquet(path, index=False)
+    return hashlib.sha256(path.read_bytes()).hexdigest(), len(rows)
+
+
+def _completed_manifest_row(post_id, image_index, *, new_r2_key=None):
+    return {
+        "post_id": str(post_id),
+        "image_index": image_index,
+        "new_r2_key": new_r2_key or f"cut/{post_id}/{image_index}.webp",
+    }
+
+
+def test_completed_manifest_loads_compact_exact_key_tokens(tmp_path) -> None:
+    path = tmp_path / "completed.parquet"
+    sha256, rows = _write_completed_manifest(
+        path,
+        [
+            _completed_manifest_row("20", 2),
+            _completed_manifest_row("10", 0),
+        ],
+    )
+
+    tokens = load_completed_output_tokens(
+        str(path),
+        expected_prefix="cut",
+        expected_sha256=sha256,
+        expected_rows=rows,
+    )
+
+    assert tokens == {
+        make_completed_output_token("cut/10/0.webp"),
+        make_completed_output_token("cut/20/2.webp"),
+    }
+    assert all(isinstance(token, bytes) and len(token) == 16 for token in tokens)
+
+
+@pytest.mark.parametrize(
+    ("rows", "error_match"),
+    [
+        (
+            [
+                _completed_manifest_row("10", 0),
+                _completed_manifest_row("10", 0),
+            ],
+            "重复",
+        ),
+        (
+            [_completed_manifest_row("10", -1, new_r2_key="cut/10/-1.webp")],
+            "不能为负数",
+        ),
+        (
+            [_completed_manifest_row("10", 0, new_r2_key="cut/other/0.webp")],
+            "不匹配",
+        ),
+    ],
+)
+def test_completed_manifest_rejects_unsafe_identity_or_key(
+    tmp_path, rows, error_match
+) -> None:
+    path = tmp_path / "completed.parquet"
+    sha256, row_count = _write_completed_manifest(path, rows)
+
+    with pytest.raises(ValueError, match=error_match):
+        load_completed_output_tokens(
+            str(path),
+            expected_prefix="cut",
+            expected_sha256=sha256,
+            expected_rows=row_count,
+        )
+
+
+def test_completed_manifest_requires_exact_sha256_and_rows(tmp_path) -> None:
+    path = tmp_path / "completed.parquet"
+    sha256, rows = _write_completed_manifest(
+        path, [_completed_manifest_row("10", 0)]
+    )
+
+    with pytest.raises(ValueError, match="SHA-256"):
+        load_completed_output_tokens(
+            str(path),
+            expected_prefix="cut",
+            expected_sha256="0" * 64,
+            expected_rows=rows,
+        )
+    with pytest.raises(ValueError, match="行数"):
+        load_completed_output_tokens(
+            str(path),
+            expected_prefix="cut",
+            expected_sha256=sha256,
+            expected_rows=rows + 1,
+        )
 
 
 def _image_route_row(
