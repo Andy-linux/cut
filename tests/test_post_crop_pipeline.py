@@ -1396,6 +1396,155 @@ def test_explicit_route_manifest_downloads_actual_urls_and_preserves_upload_indi
         for record in logger_records["failed"]
     )
 
+def test_completed_manifest_preserves_old_keys_even_with_force_and_only_downloads_needed_sample(
+    tmp_path, monkeypatch, caplog
+) -> None:
+    caplog.set_level(logging.INFO)
+    csv_path = tmp_path / "detections.csv"
+    route_path = tmp_path / "routes.parquet"
+    completed_path = tmp_path / "completed.parquet"
+    csv_path.write_text("fixture", encoding="utf-8")
+    _write_image_routes(
+        route_path,
+        [
+            _image_route_row("123", 0, "https://source.example/123/0.webp"),
+            _image_route_row("123", 2, "https://source.example/123/2.webp"),
+            _image_route_row("789", 0, "https://source.example/789/0.webp"),
+        ],
+    )
+    completed_sha256, completed_rows = _write_completed_manifest(
+        completed_path,
+        [
+            _completed_manifest_row("123", 0),
+            _completed_manifest_row("789", 0),
+        ],
+    )
+    detections = {
+        "123": {
+            0: DetectionRow(
+                "123",
+                0,
+                True,
+                parse_bboxes("[[0.9, 0.1, 0.98, 0.9]]"),
+            )
+        },
+        "789": {0: DetectionRow("789", 0, False, [])},
+    }
+    monkeypatch.setattr(pipeline, "load_detection_samples", lambda *_: detections)
+    monkeypatch.setattr(pipeline, "preflight_exception_cleanup", lambda: None)
+
+    image_buffer = io.BytesIO()
+    Image.new("RGB", (64, 64), "red").save(image_buffer, format="WEBP")
+    payload = image_buffer.getvalue()
+
+    class FakeDownloadClient:
+        urls = []
+
+        def __init__(self, **_kwargs):
+            pass
+
+        def download(self, url):
+            self.urls.append(url)
+            return payload, None
+
+        def close(self):
+            pass
+
+    class FakeUploader:
+        upload_calls = []
+
+        def __init__(self, dry_run, r2_prefix, **_kwargs):
+            self.dry_run = dry_run
+            self.r2_prefix = r2_prefix
+            self.endpoint = "https://account.r2.example"
+            self.bucket = "target"
+            self.destination_id = "destination"
+
+        def make_key(self, post_id, image_index):
+            return build_r2_key(self.r2_prefix, post_id, image_index)
+
+        def upload(self, post_id, image_index, payload, retries, content_type):
+            key = self.make_key(post_id, image_index)
+            self.upload_calls.append((post_id, image_index, key))
+            return True, key, None
+
+    logger_records = {}
+
+    class FakeLogger:
+        def __init__(self, file_path, **_kwargs):
+            self.records = logger_records.setdefault(file_path, [])
+
+        def append(self, record):
+            self.records.append(record)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(pipeline, "DownloadClient", FakeDownloadClient)
+    monkeypatch.setattr(pipeline, "R2UploadClient", FakeUploader)
+    monkeypatch.setattr(pipeline, "JsonlAppendLogger", FakeLogger)
+
+    args = SimpleNamespace(
+        verbose=False,
+        _loaded_env_path="",
+        dry_run=False,
+        force=True,
+        max_posts=0,
+        post_id=[],
+        csv_path=str(csv_path),
+        image_routes_parquet=str(route_path),
+        completed_manifest_parquet=str(completed_path),
+        expected_completed_manifest_sha256=completed_sha256,
+        expected_completed_manifest_rows=completed_rows,
+        metadata_parquet=None,
+        base_url_template=None,
+        policy_preset="cut_700w",
+        run_id="preserve-run",
+        download_retries=0,
+        upload_retries=0,
+        success_log="success",
+        failed_log="failed",
+        crop_log="crop",
+        state_file=str(tmp_path / "state.jsonl"),
+        r2_prefix="cut",
+        r2_max_pool_connections=1,
+        upload_retry_base=0.0,
+        adopt_legacy_state=False,
+        download_workers=2,
+        process_workers=1,
+        upload_workers=1,
+        post_workers=1,
+        post_max_inflight=1,
+        download_max_inflight=2,
+        process_max_inflight=1,
+        upload_max_inflight=1,
+        http_pool_connections=2,
+        download_connect_timeout=1.0,
+        download_read_timeout=1.0,
+        download_retry_base=0.0,
+        http_adapter_retries=0,
+    )
+
+    result = pipeline.process_posts(args)
+
+    assert result == 0
+    assert sorted(FakeDownloadClient.urls) == [
+        "https://source.example/123/0.webp",
+        "https://source.example/123/2.webp",
+    ]
+    assert FakeUploader.upload_calls == [("123", 2, "cut/123/2.webp")]
+    completed_skip_records = [
+        record
+        for record in logger_records["crop"]
+        if record.get("skip_source") == "completed_manifest"
+    ]
+    assert sorted(
+        (record["post_id"], record["skipped_indices"])
+        for record in completed_skip_records
+    ) == [("123", [0]), ("789", [0])]
+    assert "上传成功=1" in caplog.text
+    assert "跳过=2" in caplog.text
+
 def test_route_manifest_missing_detection_post_fails_before_clients(
     tmp_path, monkeypatch
 ) -> None:
