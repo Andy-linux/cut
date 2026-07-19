@@ -32,6 +32,7 @@ from post_crop_pipeline import (
     load_download_counts,
     load_uploaded_state,
     make_completed_output_token,
+    make_process_executor,
     make_state_token,
     missing_required_sample_indices,
     iter_bounded_futures,
@@ -977,6 +978,14 @@ def test_post_workers_are_capped_by_smallest_global_stage_limit() -> None:
     assert cap_post_workers_for_global_limits(12, 4096, 672, 4096) == 12
     assert cap_post_workers_for_global_limits(12, 4, 2, 8) == 2
     assert cap_post_workers_for_global_limits(12, 0, 0, 0) == 1
+
+
+def test_process_pool_uses_spawn_context() -> None:
+    executor = make_process_executor(1)
+    try:
+        assert executor._mp_context.get_start_method() == "spawn"
+    finally:
+        executor.shutdown()
 
 
 def test_post_future_submission_is_bounded(monkeypatch) -> None:
