@@ -174,6 +174,52 @@ def test_run_fingerprint_changes_with_explicit_route_manifest(tmp_path) -> None:
 
     assert first != changed
 
+def test_run_fingerprint_binds_completed_manifest_identity(tmp_path) -> None:
+    csv_path = tmp_path / "detections.csv"
+    route_path = tmp_path / "routes.parquet"
+    completed_path = tmp_path / "completed.parquet"
+    csv_path.write_text("a", encoding="utf-8")
+    route_path.write_bytes(b"routes")
+    completed_path.write_bytes(b"completed-a")
+
+    first = build_run_fingerprint(
+        "batch-a",
+        str(csv_path),
+        None,
+        None,
+        "cut_700w",
+        image_routes_parquet=str(route_path),
+        completed_manifest_parquet=str(completed_path),
+        completed_manifest_sha256="1" * 64,
+        completed_manifest_rows=2,
+    )
+    completed_path.write_bytes(b"completed-changed")
+    changed_file = build_run_fingerprint(
+        "batch-a",
+        str(csv_path),
+        None,
+        None,
+        "cut_700w",
+        image_routes_parquet=str(route_path),
+        completed_manifest_parquet=str(completed_path),
+        completed_manifest_sha256="1" * 64,
+        completed_manifest_rows=2,
+    )
+    changed_confirmation = build_run_fingerprint(
+        "batch-a",
+        str(csv_path),
+        None,
+        None,
+        "cut_700w",
+        image_routes_parquet=str(route_path),
+        completed_manifest_parquet=str(completed_path),
+        completed_manifest_sha256="2" * 64,
+        completed_manifest_rows=2,
+    )
+
+    assert first != changed_file
+    assert changed_file != changed_confirmation
+
 def test_legacy_state_without_destination_is_not_reused(tmp_path, caplog) -> None:
     state_file = tmp_path / "legacy.jsonl"
     destination = build_destination_id("https://account-a.r2.example", "bucket-a")
@@ -784,6 +830,43 @@ def test_cli_accepts_explicit_route_manifest_without_legacy_source(
     assert args.image_routes_parquet == "routes.parquet"
     assert args.metadata_parquet is None
     assert args.base_url_template is None
+
+def test_cli_accepts_independently_confirmed_completed_manifest(monkeypatch) -> None:
+    _set_required_cli_env(monkeypatch)
+    monkeypatch.setenv("POST_CROP_COMPLETED_MANIFEST_PARQUET", "completed.parquet")
+    monkeypatch.setenv("POST_CROP_EXPECTED_COMPLETED_MANIFEST_SHA256", "a" * 64)
+    monkeypatch.setenv("POST_CROP_EXPECTED_COMPLETED_MANIFEST_ROWS", "6436400")
+    monkeypatch.setenv("POST_CROP_EXPECTED_R2_BUCKET", "target")
+    monkeypatch.setenv("POST_CROP_EXPECTED_R2_PREFIX", "cut")
+    monkeypatch.setenv(
+        "POST_CROP_EXPECTED_R2_ENDPOINT",
+        "https://account.r2.cloudflarestorage.com",
+    )
+
+    args = parse_args()
+
+    assert args.completed_manifest_parquet == "completed.parquet"
+    assert args.expected_completed_manifest_sha256 == "a" * 64
+    assert args.expected_completed_manifest_rows == 6436400
+
+def test_cli_rejects_partial_completed_manifest_confirmation(
+    monkeypatch, capsys
+) -> None:
+    _set_required_cli_env(monkeypatch)
+    monkeypatch.setenv("POST_CROP_COMPLETED_MANIFEST_PARQUET", "completed.parquet")
+    monkeypatch.setenv("POST_CROP_EXPECTED_R2_BUCKET", "target")
+    monkeypatch.setenv("POST_CROP_EXPECTED_R2_PREFIX", "cut")
+    monkeypatch.setenv(
+        "POST_CROP_EXPECTED_R2_ENDPOINT",
+        "https://account.r2.cloudflarestorage.com",
+    )
+
+    with pytest.raises(SystemExit):
+        parse_args()
+
+    error = capsys.readouterr().err
+    assert "POST_CROP_EXPECTED_COMPLETED_MANIFEST_SHA256" in error
+    assert "POST_CROP_EXPECTED_COMPLETED_MANIFEST_ROWS" in error
 
 def test_force_and_legacy_state_adoption_are_mutually_exclusive(monkeypatch) -> None:
     _set_required_cli_env(monkeypatch)
