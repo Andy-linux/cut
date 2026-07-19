@@ -1682,6 +1682,16 @@ def process_posts(args: argparse.Namespace) -> int:
     image_routes_parquet = (
         str(getattr(args, "image_routes_parquet", "") or "").strip() or None
     )
+    completed_manifest_parquet = (
+        str(getattr(args, "completed_manifest_parquet", "") or "").strip() or None
+    )
+    expected_completed_manifest_sha256 = (
+        str(getattr(args, "expected_completed_manifest_sha256", "") or "").strip()
+        or None
+    )
+    expected_completed_manifest_rows = int(
+        getattr(args, "expected_completed_manifest_rows", 0) or 0
+    )
     metadata_parquet = (
         str(getattr(args, "metadata_parquet", "") or "").strip() or None
     )
@@ -1689,11 +1699,12 @@ def process_posts(args: argparse.Namespace) -> int:
         str(getattr(args, "base_url_template", "") or "").strip() or None
     )
     logging.debug(
-        "配置细节: post_filters=%d csv=%s routes=%s metadata=%s "
+        "配置细节: post_filters=%d csv=%s routes=%s completed=%s metadata=%s "
         "url_template=%s retries(d/u)=%d/%d",
         len(args.post_id),
         args.csv_path,
         image_routes_parquet,
+        completed_manifest_parquet,
         metadata_parquet,
         base_url_template,
         int(args.download_retries),
@@ -1759,6 +1770,29 @@ def process_posts(args: argparse.Namespace) -> int:
             return 1
         logging.info("metadata 加载完成: post=%d", len(legacy_download_counts))
 
+    completed_output_tokens: Set[bytes] = set()
+    if completed_manifest_parquet:
+        logging.info(
+            "加载不可覆盖的旧完成清单: path=%s expected_rows=%d",
+            completed_manifest_parquet,
+            expected_completed_manifest_rows,
+        )
+        try:
+            completed_output_tokens = load_completed_output_tokens(
+                completed_manifest_parquet,
+                expected_prefix=args.r2_prefix,
+                expected_sha256=expected_completed_manifest_sha256 or "",
+                expected_rows=expected_completed_manifest_rows,
+            )
+        except Exception as exc:
+            logging.error("读取旧完成清单失败，未启动任何下载或上传: %s", exc)
+            return 1
+        logging.info(
+            "旧完成清单验证通过: protected_keys=%d sha256=%s",
+            len(completed_output_tokens),
+            expected_completed_manifest_sha256,
+        )
+
     run_id = str(args.run_id or "dry-run").strip()
     try:
         run_fingerprint = build_run_fingerprint(
@@ -1768,6 +1802,9 @@ def process_posts(args: argparse.Namespace) -> int:
             base_url_template,
             args.policy_preset,
             image_routes_parquet=image_routes_parquet,
+            completed_manifest_parquet=completed_manifest_parquet,
+            completed_manifest_sha256=expected_completed_manifest_sha256,
+            completed_manifest_rows=expected_completed_manifest_rows,
         )
     except (OSError, ValueError) as exc:
         logging.error("构建批次指纹失败: %s", exc)
@@ -1805,7 +1842,9 @@ def process_posts(args: argparse.Namespace) -> int:
 
     uploaded_state: Set[bytes] = set()
     if args.force:
-        logging.info("已启用 --force：忽略历史状态文件，全部重新上传")
+        logging.info(
+            "已启用 --force：忽略本轮历史状态，但仍保留旧完成清单中的对象"
+        )
     elif args.dry_run or not uploader.destination_id:
         logging.info("dry-run 或目标未完整配置：不复用历史上传状态")
     else:
@@ -2050,8 +2089,16 @@ def process_posts(args: argparse.Namespace) -> int:
                 return
 
             all_indices = list(route_by_index)
+            completed_manifest_indices: List[int] = []
             for idx in all_indices:
                 upload_key = uploader.make_key(post_id, idx)
+                if (
+                    make_completed_output_token(upload_key)
+                    in completed_output_tokens
+                ):
+                    completed_manifest_indices.append(idx)
+                    local_skipped += 1
+                    continue
                 token = make_state_token(
                     uploader.destination_id, run_fingerprint, upload_key
                 )
@@ -2080,8 +2127,28 @@ def process_posts(args: argparse.Namespace) -> int:
                 else:
                     pending_indices.append(idx)
 
+            if completed_manifest_indices:
+                crop_logger.append(
+                    {
+                        "time": now_iso(),
+                        "post_id": post_id,
+                        "image_index": None,
+                        "image_id": None,
+                        "applied": False,
+                        "steps": [],
+                        "crop_rect_norm": None,
+                        "reason": "旧完成清单命中，保留现有对象且不覆盖",
+                        "score": 0.0,
+                        "confidence": "high",
+                        "upload_key": None,
+                        "skip_source": "completed_manifest",
+                        "skipped_count": len(completed_manifest_indices),
+                        "skipped_indices": completed_manifest_indices,
+                    }
+                )
+
             if not pending_indices:
-                logging.debug("post=%s 全部已上传，跳过", post_id)
+                logging.debug("post=%s 全部已有完成记录，跳过", post_id)
                 return
 
             sample_required_indices: List[int] = []
