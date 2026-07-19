@@ -122,7 +122,8 @@ POST_CROP_IMAGE_ROUTES_PARQUET=/opt/pornpics-cut-700w/input/shared/pornpics_post
 
 ## 验证证据
 
-- 本地：`121 passed`、Ruff 通过、Python 语法编译通过。
+- 本地：`121 passed`；本次路由、裁切、启动器及对应测试文件的定向 Ruff 检查通过；Python 语法编译通过。
+- 全仓 Ruff 仍有 4 个与本次部署无关的既有告警，位于 `monitor_post_crop.py` 和 `wds_r2_pipeline.py`；本次未扩展范围修改这些旧脚本。
 - 两台远端：各 `121 passed`、Python 语法编译通过。
 - Python 3.12 测试期间各有一条“多线程进程 fork”弃用警告；测试成功，dry-run 不创建裁切子进程。
 - R2 凭据目标确认和 `cut` prefix 保持原配置。
