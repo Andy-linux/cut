@@ -110,7 +110,7 @@ def test_prepare_routes_sorts_preserves_mixed_hosts_and_missing_evidence(
     assert records[3]["post_id"] == "30"
     assert records[3]["image_index"] == 0
     assert records[3]["image_name"] == "0.webp"
-    assert records[3]["source_url"] is None
+    assert pd.isna(records[3]["source_url"])
     assert records[3]["source_status"] == "all_candidates_404"
     assert records[3]["source_is_valid"] is False
     assert pd.isna(records[3]["source_http_status"])
