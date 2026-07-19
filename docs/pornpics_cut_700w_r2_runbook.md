@@ -14,8 +14,11 @@
 - 下载必须优先使用逐图路由清单中的实际 HTTP 200 R2 URL；同一 post 可以跨桶。
 - 未裁切的源 WebP 直接复用原字节；其他格式和实际裁切图统一使用 `quality=90, method=0` 编码为 WebP，Content-Type 固定为 `image/webp`。
 - 状态命中同时绑定 endpoint/account、bucket、run 指纹和完整 key，不能跨桶、跨前缀或跨输入批次复用。
+- 旧完成清单中的目标 key 是不可覆盖集合；即使使用 `--force`，这些 key 也不会重新编码或上传。
 
 历史 cut_700w 日志使用的 key 也是 `cut/{post_id}/{image_index}.webp`。旧状态只有 `post_id/image_index/upload_key`，没有 endpoint/bucket，因此新版默认不信任其目标归属。
+
+本轮使用已经终审完成的 `completed_cut_manifest.parquet` 作为独立权威旧完成清单。管线在创建下载和上传客户端前核对清单 SHA-256、行数、identity 唯一性，以及每行 `new_r2_key == cut/{post_id}/{image_index}.webp`。清单命中的 key 始终保留；如果命中的 0/1 号图仍是剩余兄弟图的策略样本，只允许读取源图参与推断，不会重新写回该 key。
 
 ## 裁切与取信逻辑
 
@@ -77,6 +80,9 @@ cut/{post_id}/{原始 image_index}.webp
 POST_CROP_POLICY_PRESET=cut_700w
 POST_CROP_RUN_ID=pornpics-cut-700w-YYYYMMDD-v1
 POST_CROP_IMAGE_ROUTES_PARQUET=/mnt/pornpics_post_image_routes_20260715.parquet
+POST_CROP_COMPLETED_MANIFEST_PARQUET=/mnt/completed_cut_manifest.parquet
+POST_CROP_EXPECTED_COMPLETED_MANIFEST_SHA256=75d4c73b02d69c0713960a0da560df6e08674eb444026868d55a2ed418ce956f
+POST_CROP_EXPECTED_COMPLETED_MANIFEST_ROWS=6436400
 POST_CROP_UPLOAD_KEY_PREFIX=cut
 POST_CROP_EXPECTED_R2_PREFIX=cut
 
@@ -86,7 +92,7 @@ R2_BUCKET=<target-bucket>
 POST_CROP_EXPECTED_R2_BUCKET=<target-bucket>
 ```
 
-任何确认值缺失或不匹配，程序都会在下载/上传前退出。启动日志会打印 endpoint、bucket、prefix、目标摘要、run ID/run 指纹和 9/15/10/10 上限，不打印 access key 或 secret。run 指纹还绑定检测 CSV 与逐图路由 Parquet 的绝对路径、文件大小、修改时间、裁切上限和 WebP 编码配置；运行期间必须把输入视为只读快照。
+任何确认值缺失或不匹配，程序都会在下载/上传前退出。启动日志会打印 endpoint、bucket、prefix、目标摘要、run ID/run 指纹和 9/15/10/10 上限，不打印 access key 或 secret。run 指纹还绑定检测 CSV、逐图路由和旧完成清单的文件 identity、独立 SHA/行数确认、裁切上限及 WebP 编码配置；运行期间必须把输入视为只读快照。
 
 ## 推荐运行顺序
 
@@ -98,7 +104,7 @@ POST_CROP_EXPECTED_R2_BUCKET=<target-bucket>
    python post_crop_pipeline.py --help
    ```
 
-2. 对同一份检测 CSV/路由 Parquet 执行 dry-run。dry-run 会加载检测、完整扫描并校验路由、校验所有候选 post_id/key，但不下载、不裁切、不上传，也不使用历史状态：
+2. 对同一份检测 CSV/路由 Parquet/旧完成清单执行 dry-run。dry-run 会加载检测、完整扫描并校验路由、完整验证旧清单、校验所有候选 post_id/key，但不下载、不裁切、不上传，也不使用本轮历史状态：
 
    ```bash
    python post_crop_pipeline.py --dry-run --max-posts 100
@@ -124,7 +130,7 @@ POST_CROP_EXPECTED_R2_BUCKET=<target-bucket>
 - 默认：旧记录缺少 `destination_id` 或 `run_fingerprint`，全部忽略。这是防止跨桶或跨批次误跳过的安全行为，但若指向已经完成过的旧任务，会产生重传成本。
 - 同一已核验目标、同一输入批次续跑：先确认旧日志中的 key 全部属于当前 `cut/` 前缀，确认 endpoint/bucket 和输入快照均一致，再显式传 `--adopt-legacy-state`。程序只采用能由记录内 `post_id + image_index` 精确重建为当前 key、且已存在的目标/run 字段不冲突的旧记录；其他记录仍忽略。
 - 新目标、换桶、换账号、换前缀或换逻辑批次：不得使用 `--adopt-legacy-state`，应使用新的 run ID；目标变更时同时使用新的状态文件。
-- `--force` 会覆盖当前确认目标下的相同 key，并与 `--adopt-legacy-state` 互斥。
+- `--force` 只忽略本轮 state；它仍然不能绕过旧完成清单，不会覆盖已迁入新桶的旧 700w key。它与 `--adopt-legacy-state` 互斥。
 
 ## 已审计的批量风险
 
