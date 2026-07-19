@@ -1083,6 +1083,91 @@ def build_r2_key(prefix: str, post_id: str, image_index: int) -> str:
         raise ValueError(f"image_index 必须是非负整数: {image_index!r}")
     return f"{safe_prefix}/{post_id}/{image_index}.webp"
 
+def make_completed_output_token(upload_key: str) -> bytes:
+    """把已完成目标 key 压缩为适合数百万条内存查找的固定长度 token。"""
+    return hashlib.blake2b(upload_key.encode("utf-8"), digest_size=16).digest()
+
+def load_completed_output_tokens(
+    parquet_path: str,
+    *,
+    expected_prefix: str,
+    expected_sha256: str,
+    expected_rows: int,
+    batch_size: int = 65536,
+) -> Set[bytes]:
+    """验证并加载权威旧完成清单，返回不可覆盖的目标 key token。"""
+    normalized_sha256 = str(expected_sha256).strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", normalized_sha256):
+        raise ValueError("旧完成清单预期 SHA-256 必须是 64 位十六进制")
+    if int(expected_rows) <= 0:
+        raise ValueError("旧完成清单预期行数必须大于 0")
+
+    path = Path(parquet_path)
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    actual_sha256 = digest.hexdigest()
+    if actual_sha256 != normalized_sha256:
+        raise ValueError(
+            "旧完成清单 SHA-256 不匹配: "
+            f"expected={normalized_sha256}, actual={actual_sha256}"
+        )
+
+    try:
+        import pyarrow.parquet as pq
+    except Exception as exc:
+        raise RuntimeError(f"读取旧完成清单 parquet 需要 pyarrow: {exc}") from exc
+
+    required_columns = ["post_id", "image_index", "new_r2_key"]
+    parquet_file = pq.ParquetFile(path)
+    missing_columns = [
+        column for column in required_columns if column not in parquet_file.schema.names
+    ]
+    if missing_columns:
+        raise ValueError("旧完成清单缺少列: " + ", ".join(missing_columns))
+
+    completed_tokens: Set[bytes] = set()
+    row_count = 0
+    for batch in parquet_file.iter_batches(
+        batch_size=max(1, int(batch_size)), columns=required_columns
+    ):
+        for row in batch.to_pylist():
+            raw_post_id = row.get("post_id")
+            raw_image_index = row.get("image_index")
+            raw_key = row.get("new_r2_key")
+            if raw_post_id is None or raw_image_index is None or raw_key is None:
+                raise ValueError("旧完成清单存在空 post_id、image_index 或 new_r2_key")
+            post_id = str(raw_post_id).strip()
+            image_index = int(raw_image_index)
+            if image_index < 0:
+                raise ValueError(
+                    f"旧完成清单 image_index 不能为负数: {post_id}/{image_index}"
+                )
+            expected_key = build_r2_key(expected_prefix, post_id, image_index)
+            actual_key = str(raw_key).strip()
+            if actual_key != expected_key:
+                raise ValueError(
+                    "旧完成清单 new_r2_key 与固定 key schema 不匹配: "
+                    f"identity={post_id}/{image_index}, "
+                    f"expected={expected_key!r}, actual={actual_key!r}"
+                )
+            token = make_completed_output_token(actual_key)
+            if token in completed_tokens:
+                raise ValueError(
+                    "旧完成清单存在重复 (post_id,image_index): "
+                    f"{post_id}/{image_index}"
+                )
+            completed_tokens.add(token)
+            row_count += 1
+
+    if row_count != int(expected_rows):
+        raise ValueError(
+            "旧完成清单行数不匹配: "
+            f"expected={int(expected_rows)}, actual={row_count}"
+        )
+    return completed_tokens
+
 def validate_destination_confirmation(
     actual_bucket: str,
     actual_prefix: str,
