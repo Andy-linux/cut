@@ -10,6 +10,8 @@
 - 批次由 `POST_CROP_RUN_ID` 和输入/策略指纹唯一约束；新的逻辑输入批次必须换 run ID，同一批次续跑必须保持不变。
 - 三项实际值必须分别等于 `POST_CROP_EXPECTED_R2_ENDPOINT + POST_CROP_EXPECTED_R2_BUCKET + POST_CROP_EXPECTED_R2_PREFIX`。
 - MediaPics 裁切对象 key 固定为 `cut/{post_id}/{image_index}.webp`。
+- `image_index` 是最终 inventory 的原始 canonical index，不按图片数量重编号。
+- 下载必须优先使用逐图路由清单中的实际 HTTP 200 R2 URL；同一 post 可以跨桶。
 - 未裁切的源 WebP 直接复用原字节；其他格式和实际裁切图统一使用 `quality=90, method=0` 编码为 WebP，Content-Type 固定为 `image/webp`。
 - 状态命中同时绑定 endpoint/account、bucket、run 指纹和完整 key，不能跨桶、跨前缀或跨输入批次复用。
 
@@ -26,6 +28,47 @@
 
 这不是“取两张图中的最高像素比例直接套给全部图片”，而是“按方向取规范像素大值，再按目标图尺寸换算”。
 
+## 完整 post 与逐图下载路由
+
+本批权威来源为：
+
+```text
+.../gallery_full_metadata_inventory_20260715/image_actual_r2_url.parquet
+```
+
+它按 `(post_id,image_index)` 一图一行，`actual_r2_url` 是最终选中的实际
+HTTP 200 URL。先在持有 inventory 的机器生成排序快照：
+
+```bash
+python prepare_post_crop_routes.py \
+  --source "/path/to/gallery_full_metadata_inventory_20260715/image_actual_r2_url.parquet" \
+  --output input/gallery_post_image_routes_20260715.parquet \
+  --manifest input/gallery_post_image_routes_20260715.manifest.json
+```
+
+准备脚本保留所有 canonical identity，包括没有可用 URL 的行；这使下游能
+明确隔离不完整 post，而不是误把部分图片当成完整 post。输出按数值
+`post_id`、原始 `image_index` 排序，供裁切管线有界流式读取。
+
+需要下载和裁切的完整 post 集合定义为：
+
+```text
+检测 CSV 的 post 集合 ∩ 逐图路由清单覆盖集合
+```
+
+程序要求检测 CSV 内选中的每个 post 都被路由清单覆盖，否则在创建下载客户端
+和上传客户端前整批退出。对已覆盖 post，只要任一 canonical 图片没有已确认
+HTTP 200 的 `source_url`，该 post 本轮零下载、零上传。非连续 index 不再通过
+`downloaded_count -> range(N)` 猜测，而是按清单显式 index 处理。
+
+最终上传仍统一为：
+
+```text
+cut/{post_id}/{原始 image_index}.webp
+```
+
+不使用源图片扩展名，也不把源桶路径带入目标 key。
+
 ## 生产配置闸门
 
 复制 `.env.example` 为本地 `.env` 后，至少核对以下非敏感字段；凭据仍只保存在本地 `.env`：
@@ -33,6 +76,7 @@
 ```dotenv
 POST_CROP_POLICY_PRESET=cut_700w
 POST_CROP_RUN_ID=gallery-cut-700w-YYYYMMDD-v1
+POST_CROP_IMAGE_ROUTES_PARQUET=/mnt/gallery_post_image_routes_20260715.parquet
 POST_CROP_UPLOAD_KEY_PREFIX=cut
 POST_CROP_EXPECTED_R2_PREFIX=cut
 
@@ -42,7 +86,7 @@ R2_BUCKET=<target-bucket>
 POST_CROP_EXPECTED_R2_BUCKET=<target-bucket>
 ```
 
-任何确认值缺失或不匹配，程序都会在下载/上传前退出。启动日志会打印 endpoint、bucket、prefix、目标摘要、run ID/run 指纹和 9/15/10/10 上限，不打印 access key 或 secret。run 指纹还绑定检测 CSV 与 metadata 的绝对路径、文件大小、修改时间，下载 URL 模板、裁切上限和 WebP 编码配置；运行期间必须把两份输入视为只读快照。
+任何确认值缺失或不匹配，程序都会在下载/上传前退出。启动日志会打印 endpoint、bucket、prefix、目标摘要、run ID/run 指纹和 9/15/10/10 上限，不打印 access key 或 secret。run 指纹还绑定检测 CSV 与逐图路由 Parquet 的绝对路径、文件大小、修改时间、裁切上限和 WebP 编码配置；运行期间必须把输入视为只读快照。
 
 ## 推荐运行顺序
 
@@ -54,7 +98,7 @@ POST_CROP_EXPECTED_R2_BUCKET=<target-bucket>
    python post_crop_pipeline.py --help
    ```
 
-2. 对同一份 CSV/parquet 执行 dry-run。dry-run 会加载检测和 metadata、校验所有候选 post_id/key，但不下载、不裁切、不上传，也不使用历史状态：
+2. 对同一份检测 CSV/路由 Parquet 执行 dry-run。dry-run 会加载检测、完整扫描并校验路由、校验所有候选 post_id/key，但不下载、不裁切、不上传，也不使用历史状态：
 
    ```bash
    python post_crop_pipeline.py --dry-run --max-posts 100
@@ -99,13 +143,16 @@ POST_CROP_EXPECTED_R2_BUCKET=<target-bucket>
 | 百万 post 一次提交 | 为每个 post 预创建 Future | `POST_CROP_POST_MAX_INFLIGHT` 有界窗口 | Future 内存从 O(全量 post) 降为 O(窗口) |
 | inflight 被 post 并发倍增、permit 泄漏或 orphan Future | 三阶段上限再乘 post_workers，异常路径可能遗失 permit/遗留任务 | post_workers 受最小全局阶段上限约束，阶段窗口按 post 均摊；post 退出会 cancel/drain 余下 Future | 示例提交窗口总和不超过 4,096/672/4,096，异常不再死锁或带着旧任务进入下一 post |
 | metadata 全列载入 | 先读完整 parquet 再保留两列 | schema 预读后只加载 post_id 与 downloaded_count | 避免 categories/tags/URL 等大列占用内存 |
+| 多桶图片按单域模板猜 URL | 所有图片拼成同一个 hostname/path | 从最终 inventory 生成逐图实际 URL 路由，按 post 流式读取 | 混合桶和非标准源路径不会再下载错图 |
+| 非连续 index 被 `range(downloaded_count)` 重编号 | 可能请求不存在的 index 并把图片写错 key | 下载与上传都使用清单原始 image_index | 目标 key 与 canonical identity 一一对应 |
+| 缺 URL post 部分上传 | 只处理能拼出/下载到的图片 | 缺任一实际 HTTP 200 URL 时整 post 零上传 | 避免目标桶出现不完整 post |
 | 千万行日志逐条开关文件 | 每条 append 都重新 open/close | 持久 writer；success/crop/state 每 100 条 flush，failed 每条 flush | 显著降低文件系统调用；硬崩溃最多使约 99 条状态安全重传，不会换 key |
 
 `put_object` 成功仍以 R2 S3 API 返回无异常为准，没有为每张图额外执行 `head_object`，避免把 API 次数和成本翻倍。生产正确性通过目标确认、确定性 key、追加日志和 canary 抽查保证。
 
 ## 仍需按数据规模观察的边界
 
-- 检测样本表、`post_id -> downloaded_count`、状态 token 集合仍在内存中常驻。1000 万条状态仅集合约需 0.8–0.9 GiB，此外还要计入检测对象、metadata 字典和 Python 开销；全量前应以真实文件做 RSS canary。
+- 检测样本表和状态 token 集合仍在内存中常驻；逐图 URL 通过排序 Parquet 按 post 流式读取，不把 2760 万 URL 全量放进 Python 字典。1000 万条状态仅集合约需 0.8–0.9 GiB，此外还要计入检测对象和 Python 开销；全量前应以真实文件做 RSS canary。
 - 单个 post 会先把该 post 待处理图片的压缩字节保存在 `image_bytes_map`，裁切编码时还有短时解码内存。MediaPics 常规 post 数量较小时可控，但超长 post 的长尾会放大 `post_workers` 倍的峰值；应先统计最大 `downloaded_count`，并用长尾 post 做 canary，必要时下调 `POST_CROP_POST_WORKERS`。
 - 每张上传成功不额外执行 `head_object`，因此不能在零额外 API 成本下证明远端读回一致。canary 必须抽样下载、检查 WebP magic/解码和 key；若任务要求逐对象强校验，需要另开校验阶段并接受额外 R2 请求成本。
 - run 指纹使用文件身份而非全文件内容哈希，目标是以低成本阻止常见跨批次误复用。输入文件必须只读、run ID 必须随逻辑批次更换；如果上游会原位改写且保留大小/时间戳，应先生成不可变快照或内容 manifest。以后若修改取信、候选排序或投影算法，即使文件不变，也必须使用新的 run ID（并同步升级代码内指纹版本），避免同一次续跑混用两套像素结果。

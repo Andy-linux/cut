@@ -4,7 +4,8 @@
 
 ## 主要脚本
 
-- `post_crop_pipeline.py`：主流程脚本（检测结果 + 元数据 -> 下载 -> 裁切 -> 上传 R2）。
+- `prepare_post_crop_routes.py`：从最终 inventory 生成按 post/image index 排序的逐图实际 R2 URL 清单。
+- `post_crop_pipeline.py`：主流程脚本（检测结果 + 逐图 R2 路由 -> 下载 -> 裁切 -> 上传 R2）。
 - `wm_crop_policy.py`：裁切策略模块（post 级策略推断、单图裁切规划）。
 - `wds_r2_pipeline.py`：**参考脚本**，用于 WebDataset tar 到 R2 的处理链路示例，不作为当前主裁切流程入口。
 
@@ -14,7 +15,7 @@
 python -m venv .venv
 source .venv/bin/activate
 python -m pip install -U pip
-python -m pip install pillow pandas requests python-dotenv boto3 botocore tqdm pyarrow
+python -m pip install pillow pandas requests python-dotenv boto3 botocore tqdm pyarrow duckdb
 ```
 
 ## cut_700w 策略
@@ -33,6 +34,7 @@ WebP 输出固定使用 `quality=90, method=0`，优先提高 8/16 核批量机�
 - `R2_BUCKET`
 - `R2_ENDPOINT`（可选）
 - `POST_CROP_RUN_ID`（非 dry-run 必填；每个逻辑输入批次唯一且稳定）
+- `POST_CROP_IMAGE_ROUTES_PARQUET`（推荐；最终逐图实际 R2 URL 清单）
 - `POST_CROP_EXPECTED_R2_ENDPOINT`（非 dry-run 必填）
 - `POST_CROP_EXPECTED_R2_BUCKET`（非 dry-run 必填）
 - `POST_CROP_UPLOAD_KEY_PREFIX=cut`
@@ -48,21 +50,35 @@ WebP 输出固定使用 `quality=90, method=0`，优先提高 8/16 核批量机�
 python post_crop_pipeline.py --help
 ```
 
-示例（先 dry-run）：
+先从最终 inventory 生成不可变逐图路由清单：
+
+```bash
+python prepare_post_crop_routes.py \
+  --source /path/to/gallery_full_metadata_inventory_20260715/image_actual_r2_url.parquet \
+  --output input/gallery_post_image_routes_20260715.parquet \
+  --manifest input/gallery_post_image_routes_20260715.manifest.json
+```
+
+新路由模式示例（先 dry-run）：
 
 ```bash
 python post_crop_pipeline.py \
   --csv-path /path/to/detection.csv \
-  --metadata-parquet /path/to/metadata.parquet \
-  --base-url-template "https://example.com/{post_id}/{image_index}.jpg" \
+  --image-routes-parquet input/gallery_post_image_routes_20260715.parquet \
   --dry-run
 ```
+
+候选 post 来自检测 CSV；程序在任何下载前要求这些 post 全部出现在路由清单。
+一个 post 的每张 canonical 图片按清单内 `source_url` 下载，允许同一 post 混用
+不同桶和非连续原始 index。任一图片没有已确认 HTTP 200 URL 时，该 post 本轮
+零下载、零上传。输出 key 始终为 `cut/{post_id}/{原始 image_index}.webp`。
+旧 `metadata parquet + base URL template` 入口仍保留兼容，但不用于本批多桶数据。
 
 `--dry-run` 不下载、不裁切、不上传，也不复用历史状态；它会完成输入加载、目标/key 预检并打印运行规模。生产运行前请按 [MediaPics cut_700w R2 runbook](docs/gallery_cut_700w_r2_runbook.md) 先做小批 canary。
 
 ## 续跑状态
 
-新版状态按“endpoint/account + bucket + 当前 run 指纹 + 完整 object key”去重，避免换桶、换前缀或换输入批次后把旧记录误当成已上传。run 指纹绑定 `POST_CROP_RUN_ID`、检测/metadata 文件身份、下载模板、裁切策略与输出编码配置；新的逻辑批次必须使用新的 run ID。旧版状态缺少目标或 run 身份，默认忽略并重传；只有在人工核验其确实属于当前目标和当前批次后，才可显式使用 `--adopt-legacy-state`。`--force` 与 `--adopt-legacy-state` 互斥。
+新版状态按“endpoint/account + bucket + 当前 run 指纹 + 完整 object key”去重，避免换桶、换前缀或换输入批次后把旧记录误当成已上传。run 指纹绑定 `POST_CROP_RUN_ID`、检测文件身份、逐图路由清单（或 legacy metadata/下载模板）、裁切策略与输出编码配置；新的逻辑批次必须使用新的 run ID。旧版状态缺少目标或 run 身份，默认忽略并重传；只有在人工核验其确实属于当前目标和当前批次后，才可显式使用 `--adopt-legacy-state`。`--force` 与 `--adopt-legacy-state` 互斥。
 
 未裁切且源文件已经是无旋转 EXIF 的 WebP 时直接复用原字节；JPEG 等其他格式会转码为 WebP，保证 `.webp` key、`image/webp` Content-Type 与真实字节一致。
 
@@ -71,7 +87,7 @@ python post_crop_pipeline.py \
 ## 常用校验
 
 ```bash
-python -m py_compile wm_crop_policy.py post_crop_pipeline.py wds_r2_pipeline.py
+python -m py_compile prepare_post_crop_routes.py wm_crop_policy.py post_crop_pipeline.py wds_r2_pipeline.py
 python -m pytest -q
 python post_crop_pipeline.py --help
 python wds_r2_pipeline.py --help
