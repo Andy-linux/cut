@@ -69,7 +69,7 @@ REQUIRED_R2_ENV_KEYS = (
 )
 R2_KEY_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._=-]*$")
 CUT_700W_POLICY_PRESET = "cut_700w"
-RUN_FINGERPRINT_VERSION = "post_crop_run_v2"
+RUN_FINGERPRINT_VERSION = "post_crop_run_v3"
 OUTPUT_WEBP_QUALITY = 90
 OUTPUT_WEBP_METHOD = 0
 
@@ -321,6 +321,9 @@ def parse_args() -> argparse.Namespace:
         default_r2_pool_connections = get_env_int(
             "POST_CROP_R2_MAX_POOL_CONNECTIONS", default_upload_workers
         )
+        default_expected_completed_manifest_rows = get_env_int(
+            "POST_CROP_EXPECTED_COMPLETED_MANIFEST_ROWS", 0
+        )
     except ValueError as exc:
         parser.error(str(exc))
 
@@ -333,6 +336,22 @@ def parse_args() -> argparse.Namespace:
         "--image-routes-parquet",
         default=get_env_str("POST_CROP_IMAGE_ROUTES_PARQUET"),
         help="逐图实际 R2 URL 路由 Parquet；设置后优先于 legacy metadata/URL 模板",
+    )
+    parser.add_argument(
+        "--completed-manifest-parquet",
+        default=get_env_str("POST_CROP_COMPLETED_MANIFEST_PARQUET"),
+        help="已回传旧输出权威清单；清单内同 key 对象始终保留且不覆盖",
+    )
+    parser.add_argument(
+        "--expected-completed-manifest-sha256",
+        default=get_env_str("POST_CROP_EXPECTED_COMPLETED_MANIFEST_SHA256"),
+        help="操作者独立确认的旧完成清单 SHA-256",
+    )
+    parser.add_argument(
+        "--expected-completed-manifest-rows",
+        type=int,
+        default=default_expected_completed_manifest_rows,
+        help="操作者独立确认的旧完成清单行数",
     )
     parser.add_argument(
         "--metadata-parquet",
@@ -520,6 +539,34 @@ def parse_args() -> argparse.Namespace:
 
     if args.force and args.adopt_legacy_state:
         parser.error("--force 与 --adopt-legacy-state 不能同时使用")
+
+    completed_manifest_values = {
+        "POST_CROP_COMPLETED_MANIFEST_PARQUET": args.completed_manifest_parquet,
+        "POST_CROP_EXPECTED_COMPLETED_MANIFEST_SHA256": (
+            args.expected_completed_manifest_sha256
+        ),
+        "POST_CROP_EXPECTED_COMPLETED_MANIFEST_ROWS": (
+            args.expected_completed_manifest_rows
+        ),
+    }
+    if any(completed_manifest_values.values()) and not all(
+        completed_manifest_values.values()
+    ):
+        missing_completed_values = [
+            name for name, value in completed_manifest_values.items() if not value
+        ]
+        parser.error(
+            "旧完成清单必须同时提供路径、SHA-256 和行数，缺少: "
+            + ", ".join(missing_completed_values)
+        )
+    if args.completed_manifest_parquet:
+        if re.fullmatch(
+            r"[0-9a-fA-F]{64}",
+            str(args.expected_completed_manifest_sha256 or ""),
+        ) is None:
+            parser.error("POST_CROP_EXPECTED_COMPLETED_MANIFEST_SHA256 格式无效")
+        if int(args.expected_completed_manifest_rows) <= 0:
+            parser.error("POST_CROP_EXPECTED_COMPLETED_MANIFEST_ROWS 必须大于 0")
 
     required_values = {"csv_path": "POST_CROP_CSV_PATH"}
     missing_required = [
@@ -1020,6 +1067,9 @@ def build_run_fingerprint(
     base_url_template: Optional[str],
     policy_preset: str,
     image_routes_parquet: Optional[str] = None,
+    completed_manifest_parquet: Optional[str] = None,
+    completed_manifest_sha256: Optional[str] = None,
+    completed_manifest_rows: Optional[int] = None,
 ) -> str:
     """绑定批次输入与输出策略，防止同目标跨批次误用成功状态。"""
 
@@ -1070,6 +1120,19 @@ def build_run_fingerprint(
             "key_schema": "{prefix}/{post_id}/{image_index}.webp",
         },
     }
+    if completed_manifest_parquet:
+        normalized_completed_sha256 = str(
+            completed_manifest_sha256 or ""
+        ).strip().lower()
+        if re.fullmatch(r"[0-9a-f]{64}", normalized_completed_sha256) is None:
+            raise ValueError("旧完成清单 SHA-256 确认值无效")
+        if completed_manifest_rows is None or int(completed_manifest_rows) <= 0:
+            raise ValueError("旧完成清单行数确认值无效")
+        payload["completed_outputs"] = {
+            "manifest": file_identity(completed_manifest_parquet),
+            "expected_sha256": normalized_completed_sha256,
+            "expected_rows": int(completed_manifest_rows),
+        }
     encoded = json.dumps(
         payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
     ).encode("utf-8")
