@@ -39,3 +39,26 @@
 - 协调器：有意暂停
 - 恢复守护器：单实例运行，`wait_current_run`
 
+## 恢复完成
+
+2026-07-20T11:28:47Z，受控恢复完成：
+
+- split2 四节点 state 合计：5,509,014 / 5,509,014
+- 原 13 个 HTTP 520 download identity：全部出现在补跑新增 success 段
+- 补跑新增非预期失败：0
+- 缺失目标 success：0
+- node32、node8a、node8b 补跑审计：全部 `safe=true`
+- node16 未补跑
+
+审计通过后，恢复守护器重新启动单实例协调器。协调器重新确认 split1、
+split2 已安全完成，并在 2026-07-20T11:28:48Z 按既定顺序启动
+`split_3_remaining`。
+
+2026-07-20T11:38:23Z 复查：
+
+- 协调器：1 个实例
+- split3 四节点生产进程：各 1 个
+- split3 state：186,828 / 8,824,554
+- split3 非预期失败：0
+- node32 有 1 条缺实际 URL 的预期 `image_routes` 隔离
+- 所有生产不变量及 completed manifest 行数/SHA 保持不变
