@@ -123,3 +123,42 @@
   WebP 配置、并发、UTC 心跳、输出路径、最终退出码和汇总行。
 - 16C 首个已知缺 URL post 按设计整 post 隔离并计失败；完整 post 继续，
   这类预期隔离会使最终退出码为 2，但不代表任务异常中止。
+
+## 2026-07-20 批次再平衡与运行快照
+
+最初按部署要求把 split 1、split 2 分配给 16C，split 3 分配给 32C。
+正式运行后的图片量和实测速率表明该分配会产生很长的 16C 尾部：
+
+- split 1 新增 `9,617,841` 个 key，split 2 新增 `5,509,014` 个 key；
+  16C 原计划合计 `15,126,855` 个新 key。
+- split 3 新增 `5,585,458` 个 key。
+- 30 秒在线采样中，16C 为 `82.07` 个成功上传/秒，32C 为
+  `159.37` 个成功上传/秒；两台的日志、state 和 metadata 均持续增长。
+
+因此在不改变输入集合和 key 规则的前提下完成如下再平衡：
+
+- 16C 继续完成 split 1，不在该机启动 split 2。
+- 16C 设置
+  `/opt/pornpics-cut-700w/state/split_2_reassigned_to_32c` 防重复标记，
+  supervisor 在未来遇到 split 2 时会安全跳过。
+- split 2 的 CSV 和 post ID 文件已复制到 32C，SHA-256 分别为
+  `3dd58f85038759501a141eab3f000dc3b33fcd231f0fb735cfafd662e24ef3e6`
+  和
+  `424b71b6fea8ebed980dbdeee2c28cd42ac5f005cf7ee5aaa313236f7e1da66d`，
+  与源文件一致。
+- 32C 的 tmux `cut:split2_wait` 等待 split 3 的退出状态；split 3
+  正常完成（退出码 0 或预期隔离退出码 2）后，自动用相同保护清单和
+  32C 调优参数启动 split 2。异常退出不会自动接力。
+- 该调整只改变批次由哪台节点执行，不改变裁切策略、WebP 参数、
+  R2 bucket、`cut/{post_id}/{image_index}.webp` key、state 语义或
+  `6,323,252` 个旧 key 的保护规则。
+
+2026-07-20 00:20 UTC 快照：
+
+- 16C split 1：累计 success JSONL `56,778` 行；2 个缺 URL post
+  被整 post 安全隔离，未见上传错误。
+- 32C split 3：累计 success JSONL `150,633` 行；failed 为 0。
+- 两批 `run_metadata.json` 状态均为 `running`，每分钟更新
+  `last_heartbeat`；tmux 窗口、主管进程和主裁切进程均存活。
+- 调优中产生的首轮尝试另存为 `*_run_metadata_attempt1.json`，
+  后续从同一 uploaded state 续跑，不会丢失已完成上传记录。
