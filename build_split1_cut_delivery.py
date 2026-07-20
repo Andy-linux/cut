@@ -54,8 +54,7 @@ DEFAULT_WORK = (
     DEFAULT_REPO / "output" / "split1_delivery_build_20260720" / "work"
 )
 DEFAULT_R2_BASE_URL = (
-    "https://5f3daefd60c515dd15faad05ec4d729d."
-    "r2.cloudflarestorage.com/gallery-cropped-v1/"
+    "https://gallery-cropped-v1i1n8i5spe95x.cdnbox8.com/"
 )
 
 EXPECTED_SPLIT1_POSTS = 702_847
@@ -87,7 +86,7 @@ def utc_now() -> str:
     return datetime.now(UTC).isoformat()
 
 def normalize_r2_base_url(base_url: str) -> str:
-    """Normalize and validate the canonical destination bucket base URL."""
+    """Normalize and validate the canonical public CDN base URL."""
     value = base_url.strip()
     if not value.startswith("https://"):
         raise ValueError("r2 base URL 必须使用 https://")
@@ -95,8 +94,11 @@ def normalize_r2_base_url(base_url: str) -> str:
         raise ValueError("r2 base URL 不得包含查询参数或 fragment")
     if not value.endswith("/"):
         value += "/"
-    if not value.endswith("/gallery-cropped-v1/"):
-        raise ValueError("r2 base URL 必须明确指向 gallery-cropped-v1 桶")
+    if value != DEFAULT_R2_BASE_URL:
+        raise ValueError(
+            "r2 base URL 必须使用 gallery-cropped-v1 公开 CDN："
+            f"{DEFAULT_R2_BASE_URL}"
+        )
     return value
 
 def build_cut_key(post_id: str | int, image_index: int) -> str:
