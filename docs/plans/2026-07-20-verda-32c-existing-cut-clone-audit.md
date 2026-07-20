@@ -90,4 +90,36 @@
   `20,712,313` 个新 key。
 - 两台完整加载均得到 `6,436,400` 个保护 token；16C/32C 峰值 RSS
   约为 952/955 MiB。
-- 两台均为 `130 passed`，生产进程尚未启动，`tmux cut` 保持空闲。
+- 保护清单部署时两台均为 `130 passed`，当时生产尚未启动；随后 spawn
+  安全修正把完整测试数增加为 `131 passed`。
+
+## 2026-07-20 生产启动与速率调优
+
+- 正式生产于 2026-07-19 23:58 UTC 启动；16C 运行 split 1，32C 运行 split 3。
+- 启动前把裁切进程池改为 Python `spawn` 上下文，消除多线程进程中
+  `fork` 的潜在死锁风险；部署代码提交为
+  `3cb56ce2d85cf13f1d9f957eeecd2fa65a85aedd`。
+- 首轮保守配置实测：
+  - 16C 约 60 张/秒、网络约 7/7 MiB/s。
+  - 32C 约 90 张/秒、网络约 12/10 MiB/s。
+- 使用同一 run fingerprint 和已有 uploaded state 做一次早期调优续跑：
+  - 16C：post/download/process/upload = `16/384/14/384`。
+  - 32C：post/download/process/upload = `24/512/30/512`。
+- 调优后稳态：
+  - 16C 约 86 张/秒、网络约 11/10 MiB/s。
+  - 32C 约 170 张/秒、网络约 22/19 MiB/s。
+  - 32C 已接近此前同机约 23/23 MiB/s 的实测链路甜点，不再继续抬升。
+- 调优中断的第一次尝试保留独立
+  `*_run_metadata_attempt1.json`；正常续跑按 state 跳过已上传对象。
+- 每批持续记录：
+  - `logs/<batch>_run.log`
+  - `logs/<batch>_success.jsonl`
+  - `logs/<batch>_failed.jsonl`
+  - `logs/<batch>_crop.jsonl`
+  - `state/<batch>_uploaded_state.jsonl`
+  - `state/<batch>_run_metadata.json`
+  - `state/<batch>_exit.code`（批次结束时生成）
+- `run_metadata.json` 包含输入 SHA、代码提交、目标 bucket/prefix、裁切和
+  WebP 配置、并发、UTC 心跳、输出路径、最终退出码和汇总行。
+- 16C 首个已知缺 URL post 按设计整 post 隔离并计失败；完整 post 继续，
+  这类预期隔离会使最终退出码为 2，但不代表任务异常中止。
