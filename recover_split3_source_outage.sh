@@ -147,7 +147,9 @@ with open(failed, encoding='utf-8') as source:
         prefix = '下载失败: '
         marker = ' 错误:'
         if error.startswith(prefix) and marker in error:
-            url = error[len(prefix):].split(marker, 1)[0]
+            # The log format is "下载失败: <url>, 错误: ...". Strip the
+            # separator so the health probe does not request "<url>,".
+            url = error[len(prefix):].split(marker, 1)[0].rstrip(' ,')
             if url not in urls:
                 urls.append(url)
 
