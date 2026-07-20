@@ -39,14 +39,21 @@ def test_build_cut_key_rejects_negative_image_index() -> None:
         build_cut_key("10000050", -1)
 
 
-def test_build_cut_url_uses_canonical_bucket_base() -> None:
+def test_build_cut_url_uses_public_cdn_base() -> None:
     base_url = normalize_r2_base_url(
-        "https://account.r2.cloudflarestorage.com/pornpics-cropped-v1"
+        "https://pornpics-cropped-v1i1n8i5spe95x.cdnbox8.com"
     )
     assert build_cut_url(base_url, "10000050", 2) == (
-        "https://account.r2.cloudflarestorage.com/"
-        "pornpics-cropped-v1/cut/10000050/2.webp"
+        "https://pornpics-cropped-v1i1n8i5spe95x.cdnbox8.com/"
+        "cut/10000050/2.webp"
     )
+
+
+def test_public_cdn_base_rejects_r2_s3_api_url() -> None:
+    with pytest.raises(ValueError, match="公开 CDN"):
+        normalize_r2_base_url(
+            "https://account.r2.cloudflarestorage.com/pornpics-cropped-v1/"
+        )
 
 
 @pytest.mark.parametrize(
