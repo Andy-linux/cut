@@ -3,12 +3,25 @@ from pathlib import Path
 import pytest
 
 from build_split1_cut_delivery import (
+    EXPECTED_BLOCKED_IMAGES,
+    EXPECTED_DELIVERABLE_IMAGES,
+    EXPECTED_NEW_STATE_IMAGES,
+    EXPECTED_PROTECTED_IMAGES,
+    EXPECTED_ROUTE_IMAGES,
     build_cut_key,
     build_cut_url,
     choose_image_name,
     normalize_r2_base_url,
     require_new_output_path,
 )
+
+def test_cut_record_delivery_count_accounting() -> None:
+    assert EXPECTED_DELIVERABLE_IMAGES == (
+        EXPECTED_NEW_STATE_IMAGES + EXPECTED_PROTECTED_IMAGES
+    )
+    assert EXPECTED_ROUTE_IMAGES == (
+        EXPECTED_DELIVERABLE_IMAGES + EXPECTED_BLOCKED_IMAGES
+    )
 
 def test_build_cut_key_preserves_original_image_index() -> None:
     assert build_cut_key("10000050", 20) == "cut/10000050/20.webp"

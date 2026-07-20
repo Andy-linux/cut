@@ -1,5 +1,14 @@
 # Split1 裁切图片交付结果
 
+> **已被修正版替代。** 本文记录的是旧的“只交付 702,369 个路由完整
+> post”口径，因此主表为 12,701,997 张。正式交付现已改为“当前实际
+> split1 中所有有 cut 完成记录的图片”，包含 169 个部分 post 中已有旧
+> manifest 记录的 3,315 张，最终为 12,705,312 张、702,538 个 post。
+> 修正结果见
+> `docs/plans/2026-07-20-split1-cut-record-delivery-correction-result.md`；
+> 本文所述旧包已归档到
+> `D:\workspace\2.5数据标注\输入名单\gallery\_archive\split1_20260720_pre_cut_record_scope_20260720T2118`。
+
 完成时间：2026-07-20。
 
 ## 交付路径

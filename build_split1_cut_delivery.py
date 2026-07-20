@@ -31,6 +31,12 @@ DEFAULT_INVENTORY = Path(
     r"D:\workspace\2.5数据收集\gallery二次探索"
     r"\out\gallery_full_metadata_inventory_20260715"
 )
+DEFAULT_FIRST_GROUP = Path(
+    r"D:\workspace\2.5数据收集\gallery二次探索"
+    r"\out\gallery_category_tag_cover_dataset_20260712"
+    r"\第一批结果整合"
+    r"\gallery_category_tag_cover_first_batch_hits_20260716.parquet"
+)
 DEFAULT_ROUTES = (
     DEFAULT_REPO / "input" / "gallery_post_image_routes_20260715.parquet"
 )
@@ -56,6 +62,9 @@ EXPECTED_SPLIT1_POSTS = 702_847
 EXPECTED_ROUTE_IMAGES = 12_711_792
 EXPECTED_COMPLETE_POSTS = 702_369
 EXPECTED_COMPLETE_IMAGES = 12_701_997
+EXPECTED_DELIVERABLE_POSTS = 702_538
+EXPECTED_DELIVERABLE_IMAGES = 12_705_312
+EXPECTED_PARTIAL_POSTS_WITH_CUT = 169
 EXPECTED_INCOMPLETE_POSTS = 478
 EXPECTED_INCOMPLETE_IMAGES = 9_795
 EXPECTED_NEW_STATE_IMAGES = 9_107_746
@@ -65,8 +74,12 @@ EXPECTED_ACTIVE_MANIFEST_ROWS = 7_234_690
 EXPECTED_ACTIVE_MANIFEST_SHA256 = (
     "494379bd29fc43bbb79de48709fc271ea4b186186fbf8870479e013136748208"
 )
+EXPECTED_FIRST_GROUP_ROWS = 1_740_713
+EXPECTED_FIRST_GROUP_POSTS = 715_293
+EXPECTED_FIRST_GROUP_ROWS_IN_SPLIT1 = 1_713_975
+EXPECTED_FIRST_GROUP_POSTS_OUTSIDE_SPLIT1 = 12_446
 
-MAIN_FILE_NAME = "gallery_split1_cut_complete_images_20260720.parquet"
+MAIN_FILE_NAME = "gallery_split1_cut_record_images_20260720.parquet"
 SAFE_POST_ID_RE = re.compile(r"^[0-9]+$")
 
 def utc_now() -> str:
@@ -351,6 +364,7 @@ def create_build_relations(
     completed_manifest_path: Path,
     state_evidence_path: Path,
     inventory_dir: Path,
+    first_group_path: Path,
 ) -> dict[str, int]:
     """Create normalized post, route, completion, and label relations."""
     post_files_sql = ", ".join(sql_string(path) for path in post_id_files)
@@ -385,6 +399,54 @@ def create_build_relations(
     split1_posts = int(scalar(connection, "SELECT count(*) FROM split1_posts"))
     assert_equal(raw_split1_posts, EXPECTED_SPLIT1_POSTS, "split1 原始 post 行数")
     assert_equal(split1_posts, EXPECTED_SPLIT1_POSTS, "split1 post 数")
+
+    first_group_rows = pq.ParquetFile(first_group_path).metadata.num_rows
+    first_group_posts = int(
+        scalar(
+            connection,
+            f"""
+            SELECT count(DISTINCT post_id)
+            FROM read_parquet({sql_string(first_group_path)})
+            """,
+        )
+    )
+    first_group_rows_in_split1 = int(
+        scalar(
+            connection,
+            f"""
+            SELECT count(*)
+            FROM read_parquet({sql_string(first_group_path)}) f
+            INNER JOIN split1_posts s
+                ON f.post_id::VARCHAR = s.post_id
+            """,
+        )
+    )
+    first_group_posts_outside_split1 = int(
+        scalar(
+            connection,
+            f"""
+            SELECT count(*)
+            FROM (
+                SELECT DISTINCT f.post_id::VARCHAR AS post_id
+                FROM read_parquet({sql_string(first_group_path)}) f
+            ) source
+            LEFT JOIN split1_posts s USING (post_id)
+            WHERE s.post_id IS NULL
+            """,
+        )
+    )
+    assert_equal(first_group_rows, EXPECTED_FIRST_GROUP_ROWS, "第一批封面行数")
+    assert_equal(first_group_posts, EXPECTED_FIRST_GROUP_POSTS, "第一批封面 post 数")
+    assert_equal(
+        first_group_rows_in_split1,
+        EXPECTED_FIRST_GROUP_ROWS_IN_SPLIT1,
+        "当前 split1 覆盖的第一批封面行数",
+    )
+    assert_equal(
+        first_group_posts_outside_split1,
+        EXPECTED_FIRST_GROUP_POSTS_OUTSIDE_SPLIT1,
+        "第一批来源但不在当前 split1 的 post 数",
+    )
 
     connection.execute(
         f"""
@@ -609,7 +671,7 @@ def create_build_relations(
     labels_path = inventory_dir / "post_labels.parquet"
     connection.execute(
         f"""
-        CREATE OR REPLACE VIEW expected_complete_images AS
+        CREATE OR REPLACE VIEW split1_inventory_images AS
         SELECT
             i.post_id::VARCHAR AS post_id,
             i.image_index::INTEGER AS image_index,
@@ -621,49 +683,104 @@ def create_build_relations(
             i.image_name AS inventory_image_name,
             a.actual_r2_image_name
         FROM read_parquet({sql_string(images_path)}) i
-        INNER JOIN complete_posts c
-            ON i.post_id::VARCHAR = c.post_id
+        INNER JOIN split1_posts s
+            ON i.post_id::VARCHAR = s.post_id
         LEFT JOIN read_parquet({sql_string(actual_path)}) a
             ON i.post_id = a.post_id
             AND i.image_index = a.image_index
         """
     )
-    expected_identity_rows = int(
-        scalar(connection, "SELECT count(*) FROM expected_complete_images")
+    connection.execute(
+        """
+        CREATE OR REPLACE VIEW deliverable_images AS
+        SELECT i.*
+        FROM split1_inventory_images i
+        INNER JOIN completion_evidence e USING (post_id, image_index)
+        """
     )
-    expected_identity_unique = int(
+    split1_inventory_rows = int(
+        scalar(connection, "SELECT count(*) FROM split1_inventory_images")
+    )
+    deliverable_identity_rows = int(
+        scalar(connection, "SELECT count(*) FROM deliverable_images")
+    )
+    deliverable_identity_unique = int(
         scalar(
             connection,
             """
             SELECT count(*)
             FROM (
                 SELECT DISTINCT post_id, image_index
-                FROM expected_complete_images
+                FROM deliverable_images
             )
             """,
         )
     )
-    assert_equal(
-        expected_identity_rows, EXPECTED_COMPLETE_IMAGES, "inventory 完整 image 行数"
+    deliverable_posts = int(
+        scalar(connection, "SELECT count(DISTINCT post_id) FROM deliverable_images")
     )
     assert_equal(
-        expected_identity_unique,
-        EXPECTED_COMPLETE_IMAGES,
-        "inventory 完整 image identity 唯一数",
+        split1_inventory_rows, EXPECTED_ROUTE_IMAGES, "inventory split1 image 行数"
+    )
+    assert_equal(
+        deliverable_identity_rows,
+        EXPECTED_DELIVERABLE_IMAGES,
+        "inventory 有 cut 证据 image 行数",
+    )
+    assert_equal(
+        deliverable_identity_unique,
+        EXPECTED_DELIVERABLE_IMAGES,
+        "inventory 有 cut 证据 image identity 唯一数",
+    )
+    assert_equal(
+        deliverable_posts,
+        EXPECTED_DELIVERABLE_POSTS,
+        "有 cut 证据的交付 post 数",
     )
 
-    missing_completion_evidence = int(
+    completion_evidence_missing_inventory = int(
         scalar(
             connection,
             """
             SELECT count(*)
-            FROM expected_complete_images e
-            LEFT JOIN completion_evidence c USING (post_id, image_index)
-            WHERE c.post_id IS NULL
+            FROM completion_evidence e
+            LEFT JOIN split1_inventory_images i USING (post_id, image_index)
+            WHERE i.post_id IS NULL
             """,
         )
     )
-    assert_equal(missing_completion_evidence, 0, "完整 post 缺完成证据 image")
+    blocked_images = int(
+        scalar(
+            connection,
+            """
+            SELECT count(*)
+            FROM split1_inventory_images i
+            LEFT JOIN completion_evidence e USING (post_id, image_index)
+            WHERE e.post_id IS NULL
+            """,
+        )
+    )
+    partial_posts_with_cut = int(
+        scalar(
+            connection,
+            """
+            SELECT count(DISTINCT d.post_id)
+            FROM deliverable_images d
+            INNER JOIN incomplete_posts p USING (post_id)
+            """,
+        )
+    )
+    assert_equal(
+        completion_evidence_missing_inventory,
+        0,
+        "完成证据缺 inventory image",
+    )
+    assert_equal(blocked_images, EXPECTED_BLOCKED_IMAGES, "无 cut 证据 image 数")
+    assert_equal(
+        partial_posts_with_cut,
+        EXPECTED_PARTIAL_POSTS_WITH_CUT,
+        "有部分 cut 记录的不完整 post 数",
+    )
 
     connection.execute(
         f"""
@@ -679,8 +796,10 @@ def create_build_relations(
                 FILTER (WHERE l.label_type = 'tag')
             ) AS post_tag
         FROM read_parquet({sql_string(labels_path)}) l
-        INNER JOIN complete_posts c
-            ON l.post_id::VARCHAR = c.post_id
+        INNER JOIN (
+            SELECT DISTINCT post_id FROM deliverable_images
+        ) d
+            ON l.post_id::VARCHAR = d.post_id
         WHERE l.label_type IN ('category', 'tag')
         GROUP BY l.post_id
         """
@@ -697,10 +816,14 @@ def create_build_relations(
             """,
         )
     )
-    assert_equal(label_posts, EXPECTED_COMPLETE_POSTS, "标签聚合 post 数")
-    assert_equal(empty_labels, 0, "缺 category 或 post_tag 的完整 post")
+    assert_equal(label_posts, EXPECTED_DELIVERABLE_POSTS, "标签聚合 post 数")
+    assert_equal(empty_labels, 0, "缺 category 或 post_tag 的交付 post")
 
     return {
+        "first_group_cover_rows": first_group_rows,
+        "first_group_posts": first_group_posts,
+        "first_group_cover_rows_in_split1": first_group_rows_in_split1,
+        "first_group_posts_outside_split1": first_group_posts_outside_split1,
         "split1_posts": split1_posts,
         "route_images": route_images,
         "complete_posts": complete_posts,
@@ -710,7 +833,13 @@ def create_build_relations(
         "active_split1_images": active_split1,
         "new_state_images": new_split1,
         "completion_evidence_images": completion_evidence_images,
-        "missing_completion_evidence": missing_completion_evidence,
+        "deliverable_posts": deliverable_posts,
+        "deliverable_images": deliverable_identity_rows,
+        "partial_posts_with_cut": partial_posts_with_cut,
+        "blocked_images": blocked_images,
+        "completion_evidence_missing_inventory": (
+            completion_evidence_missing_inventory
+        ),
         "label_posts": label_posts,
     }
 
@@ -738,8 +867,7 @@ def write_main_parquet(
                 )::VARCHAR AS url,
                 l.category,
                 l.post_tag
-            FROM expected_complete_images e
-            INNER JOIN completion_evidence c USING (post_id, image_index)
+            FROM deliverable_images e
             INNER JOIN post_label_lists l USING (post_id)
             ORDER BY try_cast(e.post_id AS BIGINT), e.image_index
         )
@@ -770,6 +898,8 @@ def write_internal_audit(
                 p.missing_source_image_count,
                 count(*) FILTER (WHERE e.in_active) AS protected_completed_images,
                 count(*) FILTER (WHERE e.in_new_state) AS new_state_images,
+                count(*) FILTER (WHERE e.post_id IS NOT NULL)
+                    AS included_in_main_images,
                 p.route_image_count
                     - count(*) FILTER (WHERE e.post_id IS NOT NULL)
                     AS not_confirmed_images
@@ -802,6 +932,7 @@ def write_internal_audit(
                 ) AS image_name,
                 r.source_is_valid,
                 r.source_http_status,
+                e.post_id IS NOT NULL AS included_in_main,
                 CASE
                     WHEN e.in_active THEN 'protected_completed_before_split1'
                     WHEN e.in_new_state THEN 'split1_uploaded_state'
@@ -856,6 +987,16 @@ def write_internal_audit(
                 """,
             )
         ),
+        "partial_posts_in_main": int(
+            scalar(
+                connection,
+                """
+                SELECT count(DISTINCT e.post_id)
+                FROM completion_evidence e
+                INNER JOIN incomplete_posts p USING (post_id)
+                """,
+            )
+        ),
     }
     counts["not_confirmed_images"] = (
         counts["incomplete_images"]
@@ -866,6 +1007,11 @@ def write_internal_audit(
         counts["not_confirmed_images"],
         EXPECTED_BLOCKED_IMAGES,
         "不完整 post 未确认 image 数",
+    )
+    assert_equal(
+        counts["partial_posts_in_main"],
+        EXPECTED_PARTIAL_POSTS_WITH_CUT,
+        "进入主表的不完整 post 数",
     )
     return counts
 
@@ -962,7 +1108,7 @@ def validate_main(
             connection,
             f"""
             SELECT count(*)
-            FROM expected_complete_images e
+            FROM deliverable_images e
             LEFT JOIN {main_sql} m USING (post_id, image_index)
             WHERE m.post_id IS NULL
             """,
@@ -974,7 +1120,7 @@ def validate_main(
             f"""
             SELECT count(*)
             FROM {main_sql} m
-            LEFT JOIN expected_complete_images e USING (post_id, image_index)
+            LEFT JOIN deliverable_images e USING (post_id, image_index)
             WHERE e.post_id IS NULL
             """,
         )
@@ -1006,7 +1152,7 @@ def validate_main(
             connection,
             """
             SELECT count(*)
-            FROM expected_complete_images
+            FROM deliverable_images
             WHERE (inventory_image_name IS NULL OR trim(inventory_image_name) = '')
               AND actual_r2_image_name IS NOT NULL
               AND trim(actual_r2_image_name) <> ''
@@ -1018,7 +1164,7 @@ def validate_main(
             connection,
             """
             SELECT count(*)
-            FROM expected_complete_images
+            FROM deliverable_images
             WHERE (inventory_image_name IS NULL OR trim(inventory_image_name) = '')
               AND (
                     actual_r2_image_name IS NULL
@@ -1058,10 +1204,10 @@ def validate_main(
     status = (
         schema_names_match
         and schema_types_match
-        and row_count == EXPECTED_COMPLETE_IMAGES
-        and post_count == EXPECTED_COMPLETE_POSTS
-        and unique_identities == EXPECTED_COMPLETE_IMAGES
-        and unique_urls == EXPECTED_COMPLETE_IMAGES
+        and row_count == EXPECTED_DELIVERABLE_IMAGES
+        and post_count == EXPECTED_DELIVERABLE_POSTS
+        and unique_identities == EXPECTED_DELIVERABLE_IMAGES
+        and unique_urls == EXPECTED_DELIVERABLE_IMAGES
         and all(checks[name] == 0 for name in expected_zero)
     )
     checks["status"] = "passed" if status else "failed"
@@ -1112,24 +1258,50 @@ def write_delivery_docs(
     build_counts: dict[str, int],
     audit_counts: dict[str, int],
     r2_base_url: str,
+    first_group_path: Path,
+    inventory_dir: Path,
 ) -> None:
     """Write Chinese-first package documentation and selection summary."""
-    readme = f"""# MediaPics split1 完整裁切图片清单
+    readme = f"""# MediaPics split1 有 cut 记录图片清单
 
 主交付文件：`{MAIN_FILE_NAME}`
 
-## 数据范围
+## 三层统计口径
+
+### 1. 上游封面来源层
+
+- 来源：`{first_group_path}`
+- 命中封面图片：{build_counts['first_group_cover_rows']:,}
+- 命中封面所属 post：{build_counts['first_group_posts']:,}
+- 其中属于当前实际 split1 的封面图片：
+  {build_counts['first_group_cover_rows_in_split1']:,}
+- 上游来源中未进入当前 split1 的 post：
+  {build_counts['first_group_posts_outside_split1']:,}
+
+上游封面层只用于说明 split1 的来源，不是本交付主表的图片粒度。
+
+### 2. 当前实际 split1 全图层
 
 - split1 原始 post：{EXPECTED_SPLIT1_POSTS:,}
 - split1 原始 image identity：{EXPECTED_ROUTE_IMAGES:,}
-- 主表完整 post：{EXPECTED_COMPLETE_POSTS:,}
-- 主表图片：{EXPECTED_COMPLETE_IMAGES:,}
-- 隔离 post：{EXPECTED_INCOMPLETE_POSTS:,}
-- 隔离 post 的图片：{EXPECTED_INCOMPLETE_IMAGES:,}
+- 路由完整 post：{EXPECTED_COMPLETE_POSTS:,}
+- 路由完整 post 图片：{EXPECTED_COMPLETE_IMAGES:,}
+- 路由不完整 post：{EXPECTED_INCOMPLETE_POSTS:,}
+- 路由不完整 post 图片：{EXPECTED_INCOMPLETE_IMAGES:,}
 
-主表只包含整 post 路由完整、且每个 `(post_id,image_index)` 都能由旧完成
-manifest 或 split1 新上传 state 证明已有 cut 对象的图片。478 个 fail-closed
-post 不进入主表，明细保存在 `_internal_audit`。
+### 3. cut-record 主交付层
+
+- 主表图片：{EXPECTED_DELIVERABLE_IMAGES:,}
+- 主表 post：{EXPECTED_DELIVERABLE_POSTS:,}
+- 完整 post：{EXPECTED_COMPLETE_POSTS:,}
+- 有部分旧 cut 记录的不完整 post：
+  {audit_counts['partial_posts_in_main']:,}
+- 无成功/cut 记录、不进入主表：{audit_counts['not_confirmed_images']:,}
+
+主表按图片 identity 判断：只要 `(post_id,image_index)` 命中旧完成 manifest
+或 split1 本轮 uploaded state，就进入主表。路由不完整 post 中已有旧 cut
+记录的 {audit_counts['protected_completed_images']:,} 张图片也进入主表；
+其余 {audit_counts['not_confirmed_images']:,} 张不构造伪完成 URL。
 
 ## 主表字段
 
@@ -1145,11 +1317,13 @@ post 不进入主表，明细保存在 `_internal_audit`。
 - `post_tag`：post metadata 的 tag，原生 `list<string>`。
 
 不包含 title、description、原始图片 URL、Gemini target 标签或运行状态字段。
+metadata 来源：`{inventory_dir}`。
 
 ## 完成证据
 
 - 本轮 split1 上传 state：{build_counts['new_state_images']:,} 张。
 - split1 命中的旧完成 manifest：{build_counts['active_split1_images']:,} 张。
+- 完成证据无重叠并集：{build_counts['completion_evidence_images']:,} 张。
 - 主表缺完成证据：{validation['main_missing_completion_evidence_rows']}。
 
 ## 打开
@@ -1165,7 +1339,7 @@ SELECT * FROM gallery_split1_cut_images LIMIT 10;
 
 ## `{MAIN_FILE_NAME}`
 
-粒度：一个完整裁切 post 中的一张已完成 cut 图片。
+粒度：当前 split1 中一张有本轮成功或旧 cut manifest 记录的图片。
 
 | Column | Parquet type | Meaning |
 |---|---|---|
@@ -1178,18 +1352,23 @@ SELECT * FROM gallery_split1_cut_images LIMIT 10;
 """
     (staging_dir / "SCHEMA.md").write_text(schema, encoding="utf-8")
 
-    logic = f"""# Split1 完整裁切图片选择逻辑（2026-07-20）
+    logic = f"""# Split1 cut-record 图片选择逻辑（2026-07-20）
 
-1. 四节点 `post_ids.txt` 去重并集必须为 {EXPECTED_SPLIT1_POSTS:,}。
-2. 每个 post 的全部逐图 route 都必须有有效 HTTP 200 source URL；否则整 post
-   fail-closed，不进入主表。
-3. 主表预期集合为 {EXPECTED_COMPLETE_POSTS:,} 个完整 post 的
-   {EXPECTED_COMPLETE_IMAGES:,} 个 `(post_id,image_index)`。
-4. 每个主表 identity 必须命中 active completed manifest 或四节点 split1
+1. 上游第一批命中封面是 {EXPECTED_FIRST_GROUP_ROWS:,} 张、
+   {EXPECTED_FIRST_GROUP_POSTS:,} 个 post；当前实际生产 split1 是其中
+   {EXPECTED_SPLIT1_POSTS:,} 个 post。
+2. 当前 split1 全图边界固定为 {EXPECTED_ROUTE_IMAGES:,} 个
+   `(post_id,image_index)`。
+3. 每个主表 identity 必须命中 active completed manifest 或四节点 split1
    uploaded state。
-5. URL 只根据已验证 identity 构造，固定 key：
+4. 两类完成证据无重叠并集为 {EXPECTED_DELIVERABLE_IMAGES:,} 张、
+   {EXPECTED_DELIVERABLE_POSTS:,} 个 post；不要求整个 post 路由完整。
+5. 路由不完整 post 中已有 cut 记录的
+   {audit_counts['protected_completed_images']:,} 张进入主表；没有 cut
+   记录的 {audit_counts['not_confirmed_images']:,} 张不进入主表。
+6. URL 只根据有完成证据的 identity 构造，固定 key：
    `cut/{{post_id}}/{{image_index}}.webp`。
-6. category/tag 只取 full metadata inventory 的 post metadata，不合并
+7. category/tag 只取 full metadata inventory 的 post metadata，不合并
    Gemini target 标签。
 """
     (staging_dir / "selection_and_completion_logic_20260720.md").write_text(
@@ -1201,6 +1380,14 @@ SELECT * FROM gallery_split1_cut_images LIMIT 10;
     ) as handle:
         writer = csv.writer(handle)
         writer.writerow(["scope", "posts", "images", "included_in_main"])
+        writer.writerow(
+            [
+                "upstream first-batch cover source",
+                EXPECTED_FIRST_GROUP_POSTS,
+                EXPECTED_FIRST_GROUP_ROWS,
+                "lineage_only",
+            ]
+        )
         writer.writerow(
             [
                 "split1 input",
@@ -1222,7 +1409,7 @@ SELECT * FROM gallery_split1_cut_images LIMIT 10;
                 "fail-closed incomplete posts",
                 EXPECTED_INCOMPLETE_POSTS,
                 EXPECTED_INCOMPLETE_IMAGES,
-                "no",
+                "partial",
             ]
         )
         writer.writerow(
@@ -1230,7 +1417,15 @@ SELECT * FROM gallery_split1_cut_images LIMIT 10;
                 "incomplete-post protected completed images",
                 "",
                 audit_counts["protected_completed_images"],
-                "no",
+                "yes",
+            ]
+        )
+        writer.writerow(
+            [
+                "all images with uploaded/cut record",
+                EXPECTED_DELIVERABLE_POSTS,
+                EXPECTED_DELIVERABLE_IMAGES,
+                "yes",
             ]
         )
         writer.writerow(
@@ -1256,7 +1451,10 @@ def build_manifest(staging_dir: Path, context: dict[str, object]) -> dict[str, o
     return {
         "created_at_utc": utc_now(),
         "dataset": MAIN_FILE_NAME,
-        "grain": "one completed cut image in one route-complete split1 post",
+        "grain": (
+            "one split1 image with either uploaded-state or "
+            "active-completed-manifest evidence"
+        ),
         "output_schema": [
             "post_id",
             "image_name",
@@ -1273,6 +1471,11 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--handoff-dir", type=Path, default=DEFAULT_HANDOFF)
     parser.add_argument("--inventory-dir", type=Path, default=DEFAULT_INVENTORY)
+    parser.add_argument(
+        "--first-group-parquet",
+        type=Path,
+        default=DEFAULT_FIRST_GROUP,
+    )
     parser.add_argument("--routes-parquet", type=Path, default=DEFAULT_ROUTES)
     parser.add_argument(
         "--completed-manifest-parquet",
@@ -1289,6 +1492,7 @@ def validate_inputs(args: argparse.Namespace) -> tuple[list[Path], list[Path]]:
     required = [
         args.handoff_dir,
         args.inventory_dir,
+        args.first_group_parquet,
         args.routes_parquet,
         args.completed_manifest_parquet,
         args.inventory_dir / "images.parquet",
@@ -1364,6 +1568,7 @@ def main() -> int:
             completed_manifest_path=args.completed_manifest_parquet,
             state_evidence_path=state_evidence_path,
             inventory_dir=args.inventory_dir,
+            first_group_path=args.first_group_parquet,
         )
         main_path = staging_dir / MAIN_FILE_NAME
         write_main_parquet(connection, main_path, args.r2_base_url)
@@ -1380,6 +1585,8 @@ def main() -> int:
             build_counts=build_counts,
             audit_counts=audit_counts,
             r2_base_url=args.r2_base_url,
+            first_group_path=args.first_group_parquet,
+            inventory_dir=args.inventory_dir,
         )
         validation_payload = {
             "generated_at_utc": utc_now(),
@@ -1412,12 +1619,17 @@ def main() -> int:
             {
                 "split1_posts": EXPECTED_SPLIT1_POSTS,
                 "split1_route_images": EXPECTED_ROUTE_IMAGES,
-                "main_posts": EXPECTED_COMPLETE_POSTS,
-                "main_images": EXPECTED_COMPLETE_IMAGES,
+                "main_posts": EXPECTED_DELIVERABLE_POSTS,
+                "main_images": EXPECTED_DELIVERABLE_IMAGES,
+                "complete_posts": EXPECTED_COMPLETE_POSTS,
+                "complete_post_images": EXPECTED_COMPLETE_IMAGES,
+                "partial_posts_with_cut": EXPECTED_PARTIAL_POSTS_WITH_CUT,
                 "incomplete_posts": EXPECTED_INCOMPLETE_POSTS,
                 "incomplete_images": EXPECTED_INCOMPLETE_IMAGES,
+                "blocked_images_without_cut_record": EXPECTED_BLOCKED_IMAGES,
                 "r2_bucket": "gallery-cropped-v1",
                 "r2_key_schema": "cut/{post_id}/{image_index}.webp",
+                "first_group_cover_source": str(args.first_group_parquet),
                 "metadata_inventory": str(args.inventory_dir),
                 "split1_handoff": str(args.handoff_dir),
             },
