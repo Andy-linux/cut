@@ -1,5 +1,11 @@
 # Split1 cut-record 交付口径修正结果
 
+> **公开 URL 已再次修正。** 本文最初生成的主表 identity 和 cut-record
+> 口径正确，但 `url` 曾使用 R2 S3 API 地址。正式目录现已改为
+> `https://gallery-cropped-v1i1n8i5spe95x.cdnbox8.com/cut/{post_id}/{image_index}.webp`；
+> 详细结果见
+> `docs/plans/2026-07-20-split1-public-cdn-url-correction-result.md`。
+
 完成时间：2026-07-20。
 
 ## 结论
@@ -18,16 +24,17 @@
 - 702,538 个 post；
 - 唯一 `(post_id,image_index)`：12,705,312；
 - 唯一 cut URL：12,705,312；
-- 文件大小：93,963,873 bytes；
+- 文件大小：92,268,485 bytes；
 - SHA-256：
-  `1f39818ef83c709a780b1df41a89f810eed879cfb72888749b1c99fce8799657`。
+  `ab825cb1bf9419767b11111c363225d1cd58cc7effb46ebad1c7f53a517025f0`。
 
 字段固定为：
 
 `post_id, image_name, image_index, url, category, post_tag`
 
-其中 `url` 是已上传到新 R2 桶、带 `cut/` 前缀的对象地址。主表没有空
-category、空 post_tag、重复 identity、重复 URL 或非规范 cut URL。
+其中 `url` 是新桶的公开 CDN 地址，固定为
+`https://gallery-cropped-v1i1n8i5spe95x.cdnbox8.com/cut/{post_id}/{image_index}.webp`。
+主表没有空 category、空 post_tag、重复 identity、重复 URL 或非规范 cut URL。
 
 ## 三层统计口径
 

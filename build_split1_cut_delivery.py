@@ -1264,6 +1264,7 @@ def write_delivery_docs(
     inventory_dir: Path,
 ) -> None:
     """Write Chinese-first package documentation and selection summary."""
+    public_cdn_base_url = normalize_r2_base_url(r2_base_url)
     readme = f"""# MediaPics split1 有 cut 记录图片清单
 
 主交付文件：`{MAIN_FILE_NAME}`
@@ -1313,8 +1314,8 @@ def write_delivery_docs(
 - `image_name`：metadata inventory 原始图片名；为空时使用同一 inventory
   的实际 R2 图片名补齐。
 - `image_index`：原始图片索引，int32，不重新编号。
-- `url`：新 R2 canonical URL，key 固定为
-  `cut/{{post_id}}/{{image_index}}.webp`。
+- `url`：新桶公开 CDN URL，固定为
+  `{public_cdn_base_url}cut/{{post_id}}/{{image_index}}.webp`。
 - `category`：post metadata 的 category，原生 `list<string>`。
 - `post_tag`：post metadata 的 tag，原生 `list<string>`。
 
@@ -1348,7 +1349,7 @@ SELECT * FROM gallery_split1_cut_images LIMIT 10;
 | `post_id` | `string` | MediaPics post/gallery ID。 |
 | `image_name` | `string` | metadata inventory 图片名。 |
 | `image_index` | `int32` | 原始图片索引，不重新编号。 |
-| `url` | `string` | `{normalize_r2_base_url(r2_base_url)}cut/{{post_id}}/{{image_index}}.webp`。 |
+| `url` | `string` | `{public_cdn_base_url}cut/{{post_id}}/{{image_index}}.webp`。 |
 | `category` | `list<string>` | post metadata 的去重、排序 category。 |
 | `post_tag` | `list<string>` | post metadata 的去重、排序 tag。 |
 """
@@ -1368,8 +1369,8 @@ SELECT * FROM gallery_split1_cut_images LIMIT 10;
 5. 路由不完整 post 中已有 cut 记录的
    {audit_counts['protected_completed_images']:,} 张进入主表；没有 cut
    记录的 {audit_counts['not_confirmed_images']:,} 张不进入主表。
-6. URL 只根据有完成证据的 identity 构造，固定 key：
-   `cut/{{post_id}}/{{image_index}}.webp`。
+6. URL 只根据有完成证据的 identity 构造，固定为：
+   `{public_cdn_base_url}cut/{{post_id}}/{{image_index}}.webp`。
 7. category/tag 只取 full metadata inventory 的 post metadata，不合并
    Gemini target 标签。
 """
