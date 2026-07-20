@@ -9,6 +9,7 @@ python-dotenv
 requests
 tqdm
 dotenv
+zstandard
 
 # Optional dev tools (install as needed)
 # pytest
