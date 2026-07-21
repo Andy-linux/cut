@@ -208,3 +208,20 @@ payload 精确嵌入和来源结构已验证，增强交互和图表 SVG 未做�
 3. 若保留小写标签，只需修正文档和 split1 manifest 元数据后重打包；若恢复展示
    大小写，则需要重建三份 Parquet、六份样例、VALIDATION/MANIFEST 和三个 7z。
 4. 不需要重跑裁切、上传、完成 manifest 或 R2 key；本次问题位于交付整理层。
+
+## 2026-07-21 后续处置
+
+用户已确认接受 canonical 小写字段契约。上述标签项不再作为数据错误：
+`category` / `post_tag` 的权威定义是唯一主表
+`post_labels.normalized_label`，即 `lower(trim(label_value))` 后按 post 去重、排序。
+
+已完成对应修正：
+
+- 三个构建器和 split1/2/3 当前交付文档均已改为这一明确契约；
+- 三份主 Parquet 未重建，SHA-256 保持审计时的原值；
+- split1 manifest context 已补 `public_base_url`；
+- 三份 manifest 已刷新，三份 7z 已按 manifest 全量重建并逐项解包校验；
+- split1 之前缺失的 4 个 `_internal_audit` 文件已包含在新压缩包内。
+
+完整修正证据见
+`docs/plans/2026-07-21-split-delivery-canonical-lowercase-consistency-fix-result.md`。
