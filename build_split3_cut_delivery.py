@@ -15,6 +15,7 @@ import pyarrow.parquet as pq
 
 import build_split2_cut_delivery as base
 from build_split1_cut_delivery import (
+    CANONICAL_LABEL_CONTRACT,
     _archive_manifest_path,
     prepare_uploaded_state_evidence,
     require_new_output_path,
@@ -499,8 +500,8 @@ cut 记录的 {audit_counts["protected_completed_images"]:,} 张图片继续进�
 - `image_index`：原始图片索引，int32，不重新编号。
 - `url`：固定为
   `{normalized_base}cut/{{post_id}}/{{image_index}}.webp`。
-- `category`：post metadata 的 category，原生 `list<string>`。
-- `post_tag`：post metadata 的 tag，原生 `list<string>`。
+- `category`：{CANONICAL_LABEL_CONTRACT}中的 category，`list<string>`。
+- `post_tag`：{CANONICAL_LABEL_CONTRACT}中的 tag，`list<string>`。
 
 空标签保留为类型稳定的空列表，而不是丢弃已完成图片：
 {EXPECTED_EMPTY_CATEGORY_POSTS:,} 个 post 的 `category=[]`，
@@ -546,8 +547,8 @@ SELECT * FROM pornpics_split3_cut_images LIMIT 10;
 | `image_name` | `string` | metadata inventory 图片名。 |
 | `image_index` | `int32` | 原始图片索引，不重新编号。 |
 | `url` | `string` | `{normalized_base}cut/{{post_id}}/{{image_index}}.webp`。 |
-| `category` | `list<string>` | post metadata 的去重、排序 category；无值时为 `[]`。 |
-| `post_tag` | `list<string>` | post metadata 的去重、排序 tag；无值时为 `[]`。 |
+| `category` | `list<string>` | {CANONICAL_LABEL_CONTRACT}中的 category；无值时为 `[]`。 |
+| `post_tag` | `list<string>` | {CANONICAL_LABEL_CONTRACT}中的 tag；无值时为 `[]`。 |
 """
     (staging_dir / "SCHEMA.md").write_text(schema, encoding="utf-8")
 
@@ -566,8 +567,10 @@ SELECT * FROM pornpics_split3_cut_images LIMIT 10;
    张有旧 cut 证据并保留，其余 {EXPECTED_BLOCKED_IMAGES:,} 张不进入主表。
 6. URL 只对有完成证据的 identity 构造：
    `{normalized_base}cut/{{post_id}}/{{image_index}}.webp`。
-7. category/tag 只取 full metadata inventory，不合并 Gemini target 标签；
-   源 metadata 无值时保留为 `[]`，不因此删除已完成图片。
+7. category/tag 只取 full metadata inventory 的
+   `post_labels.normalized_label`：对源 `label_value` 执行
+   `lower(trim(label_value))` 后按 post 去重、排序；不合并 Gemini target 标签；
+   源标签无值时保留为 `[]`，不因此删除已完成图片。
 """
     (staging_dir / "selection_and_completion_logic_20260720.md").write_text(
         logic,
