@@ -17,29 +17,29 @@ split2 与 split1 使用不同目录、不同主文件名、不同 README/Manife
 - post：319,871
 - 唯一 `(post_id,image_index)`：5,509,014
 - 唯一 URL：5,509,014
-- 大小：24,680,717 bytes
+- 大小：25,201,155 bytes
 - SHA-256：
-  `29003bf6cda9086c020002f5848bb85f4f4c907f04a9bfdd826c49f88ce4314b`
+  `e6ce3788394fdab73427ecbf564fb8e0e27957b110788add1d8d33b12e11ddd0`
 
 便于整体交付的 7z：
 
 `1full-gallery_split2_20260720.7z`
 
-- 大小：24,350,324 bytes
+- 大小：24,998,727 bytes
 - SHA-256：
-  `fdf7419cbcc5c4c30beb6accf0788ecd8772bc4a628212db9b0d9d0e9b949778`
-- `7z t`：通过；归档包含 10 个用户侧文件，不含内部审计目录。
+  `46c6857627597d4767db95347f7d5e8fd8b399df645ec6b894122a93953d9a9c`
+- `7z t`：通过；归档包含用户侧文件和独立内部审计目录。
 
 ## URL 规则
 
 字段 `url` 严格写为：
 
-`https://data.example-media.test/cut/{post_id}/{原始 image_index}.webp`
+`https://gallery-cropped-v1i1n8i5spe95x.cdnbox8.com/cut/{post_id}/{原始 image_index}.webp`
 
 独立全表复核：
 
 - URL 与上述公式不一致：0
-- 非 `https://data.example-media.test/` host：0
+- 非目标 `cdnbox8.com` host：0
 - image index 重编号：0
 
 ## 选择和排除口径
@@ -89,6 +89,8 @@ split2 中确有 metadata 空标签，不应因此删除已经成功裁切和上
 - 顺序扫描 5,509,014 行，按数值 post ID、原始 image index 的物理顺序违例：0
 - Manifest 中 14 个受管文件的大小和 SHA-256 不一致：0
 - 7z 完整性测试：通过
+- 与错误 base 旧包相比，五个非 URL 字段全量漂移：0
+- 与 split1、split3 的 post 交集：0 / 0
 
 相关实现：
 

@@ -10,11 +10,12 @@ from build_split2_cut_delivery import (
 )
 
 def test_split2_cut_url_uses_requested_public_base() -> None:
-    assert normalize_r2_base_url("https://data.example-media.test") == (
-        DEFAULT_R2_BASE_URL
-    )
+    assert normalize_r2_base_url(
+        "https://gallery-cropped-v1i1n8i5spe95x.cdnbox8.com"
+    ) == DEFAULT_R2_BASE_URL
     assert build_cut_url(DEFAULT_R2_BASE_URL, "10000050", 2) == (
-        "https://data.example-media.test/cut/10000050/2.webp"
+        "https://gallery-cropped-v1i1n8i5spe95x.cdnbox8.com/"
+        "cut/10000050/2.webp"
     )
 
 def test_split2_cut_key_preserves_original_index() -> None:
@@ -23,8 +24,9 @@ def test_split2_cut_key_preserves_original_index() -> None:
 @pytest.mark.parametrize(
     "value",
     [
-        "http://data.example-media.test/",
-        "https://data.example-media.test/?token=x",
+        "http://gallery-cropped-v1i1n8i5spe95x.cdnbox8.com/",
+        "https://gallery-cropped-v1i1n8i5spe95x.cdnbox8.com/?token=x",
+        "https://data.example-media.test/",
         "https://other.example/",
     ],
 )

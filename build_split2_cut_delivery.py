@@ -43,7 +43,9 @@ DEFAULT_COMPLETED_MANIFEST = (
 )
 DEFAULT_OUTPUT = Path(r"D:\workspace\2.5数据标注\输入名单\gallery\split2_20260720")
 DEFAULT_WORK = DEFAULT_REPO / "output" / "split2_delivery_build_20260720" / "work"
-DEFAULT_R2_BASE_URL = "https://data.example-media.test/"
+DEFAULT_R2_BASE_URL = (
+    "https://gallery-cropped-v1i1n8i5spe95x.cdnbox8.com/"
+)
 
 MAIN_FILE_NAME = "gallery_split2_cut_record_images_20260720.parquet"
 PHASE = "split_2_multilingual_media_items"

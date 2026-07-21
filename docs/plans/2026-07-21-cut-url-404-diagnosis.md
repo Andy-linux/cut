@@ -38,15 +38,25 @@ completed manifest，且可以在早期 split3 uploaded-state 记录中找到。
 桶。例如 `cut/10000082/0.webp`：旧源站响应大小与目标 R2/目标 CDN 不同，说明
 同 key 可能指向旧版本图片。
 
-所以不能只修复 404 行；split2、split3 中使用旧源站 base URL 的所有行都需要按
+所以不能只修复 404 行；split2、split3 中使用旧源站 base URL 的所有行都必须按
 目标 CDN 重新生成 URL。
 
 ## 影响范围
 
 - split1 主表使用目标 CDN，当前规则正确。
-- split2 主表 5,509,014 行使用旧源站 base URL。
-- split3 主表 8,825,193 行使用旧源站 base URL。
-- split2 + split3 共 14,334,207 行需要重新生成 URL、Validation、Manifest、样本
+- 原错误版 split2 主表有 5,509,014 行旧源站 URL。
+- 原错误版 split3 主表有 8,825,193 行旧源站 URL。
+- split2 + split3 共 14,334,207 行已重新生成 URL、Validation、Manifest、样本
   和 7z 包。
 
-此处只完成只读诊断，没有修改现有交付文件、完成 manifest、R2 对象或上传状态。
+## 修复结果
+
+2026-07-21 已在原交付路径完成 corrected 包替换。修复只改变 URL 展示层，两个
+split 的 `post_id,image_name,image_index,category,post_tag` 全量漂移均为 0，
+完成证据双向差集均为 0。
+
+错误版已分别保存在：
+
+`D:\workspace\2.5数据标注\输入名单\gallery\_superseded_wrong_base_20260721T024750Z`
+
+没有修改 R2 对象、完成 manifest 或上传状态。
