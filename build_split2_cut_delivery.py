@@ -44,7 +44,9 @@ DEFAULT_COMPLETED_MANIFEST = (
 )
 DEFAULT_OUTPUT = Path(r"F:\mikomiko\2.5数据标注\输入名单\pornpics\split2_20260720")
 DEFAULT_WORK = DEFAULT_REPO / "output" / "split2_delivery_build_20260720" / "work"
-DEFAULT_R2_BASE_URL = "https://pornstar-data.mikolab.bid/"
+DEFAULT_R2_BASE_URL = (
+    "https://pornpics-cropped-v1i1n8i5spe95x.cdnbox8.com/"
+)
 
 MAIN_FILE_NAME = "pornpics_split2_cut_record_images_20260720.parquet"
 PHASE = "split_2_multilingual_pornstars"

@@ -18,24 +18,24 @@ split3 使用独立目录、主文件名、README、Manifest、Validation 和内
 - post：509,895
 - 唯一 `(post_id,image_index)`：8,825,193
 - 唯一 URL：8,825,193
-- 大小：36,427,569 bytes
+- 大小：37,231,680 bytes
 - SHA-256：
-  `93bdd2bd4a537b5c5a1c39079379dd12db2d94cbad6526f368a2787ba21a354f`
+  `e18e3dd14a02d20a62f9fa6d4ef9bcd5f897a7bd0b9e601031166d54c3530d36`
 
 整包交付文件：
 
 `1full-pornpics_split3_20260720.7z`
 
-- 大小：36,384,757 bytes
+- 大小：36,997,897 bytes
 - SHA-256：
-  `7dfdb08690d5354378d59581527ffb0cd5934a6a404d09756c216fda95d89fd1`
+  `1ed2e9dabd04a9626b7fb763d1a1dd3330f4013604f6b1e3f4feb2d5861605ba`
 - `7z t`：通过
 
 ## URL 规则
 
 字段 `url` 严格写为：
 
-`https://pornstar-data.mikolab.bid/cut/{post_id}/{原始 image_index}.webp`
+`https://pornpics-cropped-v1i1n8i5spe95x.cdnbox8.com/cut/{post_id}/{原始 image_index}.webp`
 
 全表复核结果：
 
@@ -85,6 +85,8 @@ cut 完成记录，继续进入交付；其余 452 张没有完成证据，不�
 - 452 张未确认图片误入主表：0
 - Manifest 中 14 个受管文件大小或 SHA-256 不一致：0
 - 7z 完整性测试：通过
+- 与错误 base 旧包相比，五个非 URL 字段全量漂移：0
+- 与 split1、split2 的 post 交集：0 / 0
 
 相关实现：
 
