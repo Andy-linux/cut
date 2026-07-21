@@ -56,6 +56,10 @@ DEFAULT_WORK = (
 DEFAULT_R2_BASE_URL = (
     "https://gallery-cropped-v1i1n8i5spe95x.cdnbox8.com/"
 )
+CANONICAL_LABEL_CONTRACT = (
+    "来自 `post_labels.normalized_label`（即对源 `label_value` 执行 "
+    "`lower(trim(label_value))`），并按 post 去重、排序的 canonical 小写标签"
+)
 
 EXPECTED_SPLIT1_POSTS = 702_847
 EXPECTED_ROUTE_IMAGES = 12_711_792
@@ -1316,8 +1320,8 @@ def write_delivery_docs(
 - `image_index`：原始图片索引，int32，不重新编号。
 - `url`：新桶公开 CDN URL，固定为
   `{public_cdn_base_url}cut/{{post_id}}/{{image_index}}.webp`。
-- `category`：post metadata 的 category，原生 `list<string>`。
-- `post_tag`：post metadata 的 tag，原生 `list<string>`。
+- `category`：{CANONICAL_LABEL_CONTRACT}中的 category，`list<string>`。
+- `post_tag`：{CANONICAL_LABEL_CONTRACT}中的 tag，`list<string>`。
 
 不包含 title、description、原始图片 URL、Gemini target 标签或运行状态字段。
 metadata 来源：`{inventory_dir}`。
@@ -1350,8 +1354,8 @@ SELECT * FROM gallery_split1_cut_images LIMIT 10;
 | `image_name` | `string` | metadata inventory 图片名。 |
 | `image_index` | `int32` | 原始图片索引，不重新编号。 |
 | `url` | `string` | `{public_cdn_base_url}cut/{{post_id}}/{{image_index}}.webp`。 |
-| `category` | `list<string>` | post metadata 的去重、排序 category。 |
-| `post_tag` | `list<string>` | post metadata 的去重、排序 tag。 |
+| `category` | `list<string>` | {CANONICAL_LABEL_CONTRACT}中的 category。 |
+| `post_tag` | `list<string>` | {CANONICAL_LABEL_CONTRACT}中的 tag。 |
 """
     (staging_dir / "SCHEMA.md").write_text(schema, encoding="utf-8")
 
@@ -1371,8 +1375,9 @@ SELECT * FROM gallery_split1_cut_images LIMIT 10;
    记录的 {audit_counts['not_confirmed_images']:,} 张不进入主表。
 6. URL 只根据有完成证据的 identity 构造，固定为：
    `{public_cdn_base_url}cut/{{post_id}}/{{image_index}}.webp`。
-7. category/tag 只取 full metadata inventory 的 post metadata，不合并
-   Gemini target 标签。
+7. category/tag 只取 full metadata inventory 的
+   `post_labels.normalized_label`：对源 `label_value` 执行
+   `lower(trim(label_value))` 后按 post 去重、排序；不合并 Gemini target 标签。
 """
     (staging_dir / "selection_and_completion_logic_20260720.md").write_text(
         logic, encoding="utf-8"
@@ -1468,6 +1473,33 @@ def build_manifest(staging_dir: Path, context: dict[str, object]) -> dict[str, o
         ],
         "context": context,
         "files": files,
+    }
+
+def build_manifest_context(
+    *,
+    r2_base_url: str,
+    first_group_parquet: Path,
+    inventory_dir: Path,
+    handoff_dir: Path,
+) -> dict[str, object]:
+    """Build the split1 manifest context, including the canonical public CDN."""
+    return {
+        "split1_posts": EXPECTED_SPLIT1_POSTS,
+        "split1_route_images": EXPECTED_ROUTE_IMAGES,
+        "main_posts": EXPECTED_DELIVERABLE_POSTS,
+        "main_images": EXPECTED_DELIVERABLE_IMAGES,
+        "complete_posts": EXPECTED_COMPLETE_POSTS,
+        "complete_post_images": EXPECTED_COMPLETE_IMAGES,
+        "partial_posts_with_cut": EXPECTED_PARTIAL_POSTS_WITH_CUT,
+        "incomplete_posts": EXPECTED_INCOMPLETE_POSTS,
+        "incomplete_images": EXPECTED_INCOMPLETE_IMAGES,
+        "blocked_images_without_cut_record": EXPECTED_BLOCKED_IMAGES,
+        "r2_bucket": "gallery-cropped-v1",
+        "r2_key_schema": "cut/{post_id}/{image_index}.webp",
+        "public_base_url": normalize_r2_base_url(r2_base_url),
+        "first_group_cover_source": str(first_group_parquet),
+        "metadata_inventory": str(inventory_dir),
+        "split1_handoff": str(handoff_dir),
     }
 
 def parse_args() -> argparse.Namespace:
@@ -1619,23 +1651,12 @@ def main() -> int:
             handler.flush()
         manifest = build_manifest(
             staging_dir,
-            {
-                "split1_posts": EXPECTED_SPLIT1_POSTS,
-                "split1_route_images": EXPECTED_ROUTE_IMAGES,
-                "main_posts": EXPECTED_DELIVERABLE_POSTS,
-                "main_images": EXPECTED_DELIVERABLE_IMAGES,
-                "complete_posts": EXPECTED_COMPLETE_POSTS,
-                "complete_post_images": EXPECTED_COMPLETE_IMAGES,
-                "partial_posts_with_cut": EXPECTED_PARTIAL_POSTS_WITH_CUT,
-                "incomplete_posts": EXPECTED_INCOMPLETE_POSTS,
-                "incomplete_images": EXPECTED_INCOMPLETE_IMAGES,
-                "blocked_images_without_cut_record": EXPECTED_BLOCKED_IMAGES,
-                "r2_bucket": "gallery-cropped-v1",
-                "r2_key_schema": "cut/{post_id}/{image_index}.webp",
-                "first_group_cover_source": str(args.first_group_parquet),
-                "metadata_inventory": str(args.inventory_dir),
-                "split1_handoff": str(args.handoff_dir),
-            },
+            build_manifest_context(
+                r2_base_url=args.r2_base_url,
+                first_group_parquet=args.first_group_parquet,
+                inventory_dir=args.inventory_dir,
+                handoff_dir=args.handoff_dir,
+            ),
         )
         json_dump(staging_dir / "MANIFEST.json", manifest)
     finally:

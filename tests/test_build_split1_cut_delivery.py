@@ -3,6 +3,8 @@ from pathlib import Path
 import pytest
 
 from build_split1_cut_delivery import (
+    CANONICAL_LABEL_CONTRACT,
+    DEFAULT_R2_BASE_URL,
     EXPECTED_BLOCKED_IMAGES,
     EXPECTED_DELIVERABLE_IMAGES,
     EXPECTED_NEW_STATE_IMAGES,
@@ -10,10 +12,26 @@ from build_split1_cut_delivery import (
     EXPECTED_ROUTE_IMAGES,
     build_cut_key,
     build_cut_url,
+    build_manifest_context,
     choose_image_name,
     normalize_r2_base_url,
     require_new_output_path,
 )
+
+def test_canonical_label_contract_is_explicit() -> None:
+    assert "post_labels.normalized_label" in CANONICAL_LABEL_CONTRACT
+    assert "lower(trim(label_value))" in CANONICAL_LABEL_CONTRACT
+    assert "canonical 小写" in CANONICAL_LABEL_CONTRACT
+    assert "原生" not in CANONICAL_LABEL_CONTRACT
+
+def test_split1_manifest_context_includes_public_base_url(tmp_path: Path) -> None:
+    context = build_manifest_context(
+        r2_base_url=DEFAULT_R2_BASE_URL,
+        first_group_parquet=tmp_path / "first.parquet",
+        inventory_dir=tmp_path / "inventory",
+        handoff_dir=tmp_path / "handoff",
+    )
+    assert context["public_base_url"] == DEFAULT_R2_BASE_URL
 
 def test_cut_record_delivery_count_accounting() -> None:
     assert EXPECTED_DELIVERABLE_IMAGES == (

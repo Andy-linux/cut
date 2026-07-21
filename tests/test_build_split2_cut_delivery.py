@@ -3,11 +3,17 @@ from __future__ import annotations
 import pytest
 
 from build_split2_cut_delivery import (
+    CANONICAL_LABEL_CONTRACT,
     DEFAULT_R2_BASE_URL,
     build_cut_key,
     build_cut_url,
     normalize_r2_base_url,
 )
+
+def test_split2_uses_canonical_lowercase_label_contract() -> None:
+    assert "post_labels.normalized_label" in CANONICAL_LABEL_CONTRACT
+    assert "lower(trim(label_value))" in CANONICAL_LABEL_CONTRACT
+    assert "原生" not in CANONICAL_LABEL_CONTRACT
 
 def test_split2_cut_url_uses_requested_public_base() -> None:
     assert normalize_r2_base_url(
